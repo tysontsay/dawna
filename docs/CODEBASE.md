@@ -34,7 +34,10 @@ local-voice-assistant/
 │   ├── hotkeys.py                # Global hold-to-talk hotkey (keyboard lib)
 │   ├── transcriber.py            # faster-whisper wrapper + hallucination filtering
 │   ├── tools.py                  # The tools themselves: one function + its JSON
-│   │                              # schema side by side, plus TOOL_SCHEMAS list
+│   │                              # schema side by side. get_current_time,
+│   │                              # search_files, open_app, web_search (the
+│   │                              # last shells out to a headless Claude CLI
+│   │                              # call - see "web_search" below)
 │   └── llm.py                    # The tool-calling loop: Ollama chat → execute any
 │                                  # requested tool → feed result back → final answer
 ├── CLAUDE.md                    # Project context/instructions for Claude Code
@@ -47,7 +50,7 @@ needs so far were carried over — no tray icon, no UI overlay, no clipboard
 injection, no Ollama cleanup pass. Those either don't apply here or belong to a
 later phase.
 
-## Data flow of one utterance (Phase 2 — STT + tool-calling, no TTS yet)
+## Data flow of one utterance (Phase 2/3 — STT + tool-calling, no TTS yet)
 
 ```
  hold Right Ctrl                                    release Right Ctrl
@@ -82,6 +85,8 @@ later phase.
                       • get_current_time()                                  │
                       • search_files(query)   [read-only, scoped]           │
                       • open_app(name)        [allowlist only, no shell]    │
+                      • web_search(query)     [shells out to headless       │
+                                                Claude CLI - see below]      │
                                     │                                       │
                           result appended as a                              │
                           {"role": "tool"} message                          │
@@ -208,6 +213,48 @@ than trying it once. Tool-calling behaviour is non-deterministic, so a single
 successful test proves very little — this is the schema-tuning cost the roadmap's
 risk section warned about.
 
+## web_search — the first tool that leaves the machine
+
+`web_search(query)` shells out to the **Claude Code CLI in headless mode**
+(`claude -p "<query>" --allowedTools "WebSearch"`) rather than a search API.
+"Headless" means no interactive session — one prompt in, one text answer out,
+no chat, no UI. That's what makes it usable from a Python function call at all.
+
+Chosen over a search API for two reasons: Claude *synthesises an answer*
+("Seattle is currently about 74°F...") instead of returning a list of links,
+which is what you actually want read back to you; and it reuses the existing
+Claude subscription instead of a new API key. The tradeoff is speed — roughly
+13-19s per call versus ~1s for a local-only answer, so the schema explicitly
+tells the model to prefer answering directly when it already knows the answer.
+
+Three details worth knowing, all in `tools.web_search()`:
+
+- **`cwd=tempfile.gettempdir()`.** Claude Code reads a `CLAUDE.md` from its
+  working directory the same way this session does. Without redirecting it,
+  a spawned call inside this repo picks up *this project's* instructions -
+  it genuinely answered a test query with "Hi Tyson" before this was added.
+- **`encoding="utf-8", errors="replace"`.** Without this, Windows decodes the
+  subprocess's output using the legacy system codepage, and anything outside
+  plain ASCII gets mangled - a temperature came back as `74?F` instead of
+  `74°F` before this was added.
+- **List-form `subprocess.run()`, never `shell=True`.** Same principle as
+  `open_app`: the spoken query is passed as one argv element, so a misheard
+  phrase full of quotes or symbols is just text to the CLI, never something a
+  shell could interpret as a command.
+
+**This tool runs without a confirmation step**, by the project owner's explicit
+choice, even though it's the first thing in this project that sends anything
+off the machine - every search transmits the spoken query text to Anthropic.
+`--allowedTools "WebSearch"` is still doing real safety work independent of
+that choice: in headless mode there's no human to approve a tool call, so
+whatever isn't named there simply cannot run, no matter what the query says.
+
+This same "headless Claude CLI, one `--allowedTools` value" pattern is what
+Phase 4's calendar/Gmail/Drive connector tools will reuse - `claude mcp list`
+confirmed those connectors are already authorized at the Claude *account*
+level, not per-app. Unlike `web_search`, those write to real external state, so
+they'll need the confirmation step this tool intentionally skips.
+
 ## Adding a new tool
 
 Three edits, all small — this is the pattern to copy for Phase 3's tools:
@@ -221,9 +268,11 @@ Three edits, all small — this is the pattern to copy for Phase 3's tools:
    a callable. If it needs config (paths, allowlists), bind `cfg` there via the
    lambda, the way `open_app` and `search_files` do.
 
-Anything with real side effects (Phase 3's `run_shell_command`, `send_text_request`,
-calendar writes) additionally needs a confirmation step before it executes — see
-CLAUDE.md's non-negotiable safety rules.
+Anything with real side effects (Phase 4's calendar/Gmail/Drive connector writes)
+additionally needs a confirmation step before it executes — see CLAUDE.md's
+non-negotiable safety rules. Nothing built so far needs it yet: `open_app` only
+launches allowlisted apps, `search_files` is read-only, and `web_search` was a
+deliberate exception (see above).
 
 ## Where to change what
 
@@ -234,6 +283,7 @@ CLAUDE.md's non-negotiable safety rules.
 | Let the assistant open a new app | `config/default_config.json` → `tools.open_app` (see "The open_app allowlist" below; no code change needed) |
 | Change where file search looks | `config/default_config.json` → `tools.search_files.roots` (a list; add or remove folders) |
 | Change the LLM or point at a different Ollama | `config/default_config.json` → `llm.model` / `llm.ollama_url` |
+| Change the web search CLI/timeout | `config/default_config.json` → `tools.web_search` |
 | Add a brand-new tool | See "Adding a new tool" above — `tools.py` + `llm.py` |
 | Tune hallucination filtering | `src/assistant/transcriber.py` → `_KNOWN_HALLUCINATIONS` + the threshold values in config |
 | Change what happens after transcription | `main.py` → `_handle_utterance()` |

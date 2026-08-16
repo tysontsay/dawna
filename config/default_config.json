@@ -1,0 +1,29 @@
+{
+  "gpu": {
+    "cuda_visible_devices": "GPU-3c8507f4-5815-784c-0060-0e03133b2ed8",
+    "_comment": "UUID of the RTX 3060 12GB (nvidia-smi -L index 0 on this machine) - the card with NO display attached. The RTX 3060 Ti (GPU-2154c0cc...) drives the monitors, so it stays free. Pinning by UUID instead of index means driver/PCI reordering can never move the app onto the display GPU. Inside the app the pinned card is then CUDA device 0, because it is the only device CUDA can see."
+  },
+  "audio": {
+    "sample_rate": 16000,
+    "input_device": null,
+    "_comment": "input_device null = system default microphone. Run 'python -m sounddevice' inside the venv to list device indices."
+  },
+  "whisper": {
+    "model": "small",
+    "compute_type": "float16",
+    "language": "en",
+    "beam_size": 1,
+    "_beam_size_comment": "1 is greedy decoding: fast and accurate enough for dictation-length clips. Raise to 5 if accuracy is an issue and you can spare the time.",
+    "min_audio_seconds": 0.3,
+    "no_speech_threshold": 0.6,
+    "logprob_threshold": -1.0
+  },
+  "hotkeys": {
+    "dictate": "right ctrl"
+  },
+  "llm": {
+    "model": "qwen2.5:7b-instruct",
+    "ollama_url": "http://127.0.0.1:11434",
+    "_comment": "qwen2.5:7b-instruct reports tool-calling support ('capabilities': ['completion', 'tools'] via /api/tags). Confirmed pulled and reachable as of the Phase 0 check."
+  }
+}

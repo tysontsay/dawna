@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# User-local settings (defaults live in config/default_config.json)
+config/settings.json
+.env
+
+# Model caches (models download on first run)
+models/
+*.bin
+*.gguf
+
+# OS / editor noise
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

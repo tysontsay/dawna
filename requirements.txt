@@ -1,0 +1,18 @@
+# Speech-to-text (CTranslate2-based, CUDA-accelerated)
+faster-whisper>=1.0.3
+
+# CUDA runtime libraries for CTranslate2 on Windows (cuBLAS + cuDNN 9 for CUDA 12).
+# Shipped as pip wheels so no system-wide CUDA Toolkit install is needed;
+# src/assistant/gpu.py adds their DLL folders to the search path at startup.
+nvidia-cublas-cu12
+nvidia-cudnn-cu12>=9,<10
+
+# Audio capture
+sounddevice>=0.4.6
+numpy>=1.26
+
+# Global hotkey (system-wide hold-to-talk)
+keyboard>=0.13.5
+
+# Local LLM + tool-calling client (talks to Ollama's HTTP API at 127.0.0.1:11434)
+ollama>=0.3.0

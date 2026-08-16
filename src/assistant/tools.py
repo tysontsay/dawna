@@ -181,6 +181,23 @@ def build_open_app_schema(cfg: dict) -> dict:
 # --- web search -----------------------------------------------------------
 
 
+# Granting WebFetch is not enough by itself - it only means Claude COULD read
+# a live page, not that it will. Left to its own judgement it defaults to the
+# cheaper WebSearch-snippet-only path, and snippets can be stale: a real test
+# reported 83F for New York at 5am, which turned out to be a cached afternoon
+# reading. Explicitly telling it to verify freshness for time-sensitive
+# queries is what actually changes its behaviour - confirmed by testing the
+# same weather query with and without this instruction.
+_FRESHNESS_INSTRUCTION = (
+    "If this question is about something time-sensitive (current weather, "
+    "live conditions, today's news, current status), verify with a live page "
+    "fetch rather than trusting a cached search snippet alone - snippets can "
+    "be hours stale or reflect the wrong time of day. Sanity-check the "
+    "result against the current time before answering. Otherwise, answer "
+    "directly without over-searching."
+)
+
+
 def web_search(query: str, cfg: dict) -> str:
     """Answer a question that needs current information, by handing it to the
     Claude Code CLI in headless mode ("-p" = print: one prompt in, an answer
@@ -202,9 +219,19 @@ def web_search(query: str, cfg: dict) -> str:
             "found on PATH."
         )
 
+    # A single line, deliberately - joining with "\n\n" here silently broke
+    # --allowedTools when this argument passes through claude.CMD (an npm
+    # batch-script wrapper) via Python's subprocess.run(). The newline
+    # apparently corrupts the wrapper's argument forwarding to the real
+    # process, making it report "no permission" for tools that WERE granted.
+    # The identical multi-line text worked fine typed directly into a shell -
+    # this is specific to how Python's subprocess builds the Windows command
+    # line for a list of arguments, not a Claude Code behaviour.
+    prompt = f"{query} {_FRESHNESS_INSTRUCTION}"
+
     # A list, never shell=True: the query is passed as one argv element, so a
     # misheard phrase full of quotes or ampersands is just text, not commands.
-    command = [cli, "-p", query, "--allowedTools", settings["allowed_tools"]]
+    command = [cli, "-p", prompt, "--allowedTools", settings["allowed_tools"]]
 
     try:
         result = subprocess.run(

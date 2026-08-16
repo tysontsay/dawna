@@ -42,9 +42,9 @@
     },
     "web_search": {
       "cli": "claude",
-      "allowed_tools": "WebSearch",
+      "allowed_tools": "WebSearch,WebFetch",
       "timeout_seconds": 90,
-      "_comment": "web_search shells out to the Claude Code CLI in headless mode (claude -p '<query>'). allowed_tools is deliberately just WebSearch: in headless mode there is no human to approve tool use, so anything not pre-authorised here simply cannot run. Requires the Claude Code CLI installed and signed in."
+      "_comment": "web_search shells out to the Claude Code CLI in headless mode (claude -p '<query>'). allowed_tools is the ONLY thing authorised to run - in headless mode there is no human to approve tool use, so anything not listed here simply cannot fire. WebSearch alone returns cached search-engine snippets, which for time-sensitive queries (weather) can be stale by hours or reflect the wrong time of day - confirmed when it reported 83F for New York at 5am, actually a stale afternoon-high snippet. WebFetch lets it read a live, timestamped page to verify, which fixed that (correct answer: 67F, timestamped 5:15am). Requires the Claude Code CLI installed and signed in."
     },
     "search_files": {
       "roots": [

@@ -227,7 +227,7 @@ Claude subscription instead of a new API key. The tradeoff is speed — roughly
 13-19s per call versus ~1s for a local-only answer, so the schema explicitly
 tells the model to prefer answering directly when it already knows the answer.
 
-Three details worth knowing, all in `tools.web_search()`:
+Several details worth knowing, all in `tools.web_search()`:
 
 - **`cwd=tempfile.gettempdir()`.** Claude Code reads a `CLAUDE.md` from its
   working directory the same way this session does. Without redirecting it,
@@ -241,6 +241,25 @@ Three details worth knowing, all in `tools.web_search()`:
   `open_app`: the spoken query is passed as one argv element, so a misheard
   phrase full of quotes or symbols is just text to the CLI, never something a
   shell could interpret as a command.
+- **`allowed_tools` is `"WebSearch,WebFetch"`, not `WebSearch` alone.**
+  `WebSearch` returns cached search-engine snippets, which for time-sensitive
+  facts (weather especially) can be stale by hours or reflect the wrong time
+  of day - a real test asked for New York's weather at ~5am and got back an
+  83°F snippet that was actually a stale afternoon reading. Granting
+  `WebFetch` lets it read a live, timestamped page to verify - but only when
+  something also tells it to. It defaults to the cheaper search-only path
+  otherwise.
+- **`_FRESHNESS_INSTRUCTION` is appended to every query, as a single line.**
+  This is what actually makes it use `WebFetch` for time-sensitive questions
+  instead of just being allowed to. It **must** be one line - joining it onto
+  the query with `"\n\n"` silently broke `--allowedTools` entirely (the CLI
+  started claiming it had no search permission at all), specifically when
+  the multi-line argument passes through `claude.CMD` - an npm batch-script
+  wrapper - via Python's `subprocess.run()`. The identical text worked fine
+  typed directly into a shell; this is a Windows argument-passing quirk
+  between Python's subprocess and a `.CMD` wrapper, not a Claude Code bug.
+  Cost: verified answers now take ~30-60s rather than ~15-20s, since it's
+  genuinely cross-checking sources instead of trusting the first snippet.
 
 **This tool runs without a confirmation step**, by the project owner's explicit
 choice, even though it's the first thing in this project that sends anything

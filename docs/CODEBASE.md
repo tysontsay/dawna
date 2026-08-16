@@ -12,12 +12,13 @@ module, this file gets updated in the same change.
 ```
 local-voice-assistant/
 ├── main.py                     # Entry point. Loads config, pins the GPU, wires
-│                                # hotkey → recorder → transcriber → console print.
+│                                # hotkey → recorder → transcriber → LLM loop → print.
 ├── requirements.txt            # Python deps (faster-whisper, sounddevice, keyboard,
-│                                # CUDA DLL wheels)
+│                                # ollama, CUDA DLL wheels)
 ├── config/
-│   ├── default_config.json     # Every setting, with defaults. Committed.
-│   │                            # GPU UUID, whisper model, hotkey all live here.
+│   ├── default_config.json     # Every setting, with defaults. Committed. GPU UUID,
+│   │                            # whisper model, hotkey, LLM model, and the
+│   │                            # open_app allowlist / search_files root all live here.
 │   └── settings.json           # NOT created yet. Your local overrides only, if you
 │                                # ever want to change a default without editing the
 │                                # committed file. Gitignored.
@@ -31,7 +32,11 @@ local-voice-assistant/
 │   ├── gpu.py                   # CUDA_VISIBLE_DEVICES pinning + nvidia pip-wheel DLL paths
 │   ├── audio.py                 # Recorder: mic capture via sounddevice (start/stop)
 │   ├── hotkeys.py                # Global hold-to-talk hotkey (keyboard lib)
-│   └── transcriber.py            # faster-whisper wrapper + hallucination filtering
+│   ├── transcriber.py            # faster-whisper wrapper + hallucination filtering
+│   ├── tools.py                  # The tools themselves: one function + its JSON
+│   │                              # schema side by side, plus TOOL_SCHEMAS list
+│   └── llm.py                    # The tool-calling loop: Ollama chat → execute any
+│                                  # requested tool → feed result back → final answer
 ├── CLAUDE.md                    # Project context/instructions for Claude Code
 └── local-voice-assistant-roadmap.md  # High-level phase-by-phase roadmap
 ```
@@ -42,7 +47,7 @@ needs so far were carried over — no tray icon, no UI overlay, no clipboard
 injection, no Ollama cleanup pass. Those either don't apply here or belong to a
 later phase.
 
-## Data flow of one dictation (Phase 1 — no LLM yet)
+## Data flow of one utterance (Phase 2 — STT + tool-calling, no TTS yet)
 
 ```
  hold Right Ctrl                                    release Right Ctrl
@@ -67,11 +72,43 @@ later phase.
                                                                             │
                                                                        raw text
                                                                             ▼
-                                                              print(f"> {text}")
+                                                                  llm.run(text, cfg)
+                                                                            │
+                                    ┌───────────────────────────────────────┤
+                          model asks for a tool                    no tool needed
+                                    │                                       │
+                                    ▼                                       │
+                    tools.py — dispatch by name                             │
+                      • get_current_time()                                  │
+                      • search_files(query)   [read-only, scoped]           │
+                      • open_app(name)        [allowlist only, no shell]    │
+                                    │                                       │
+                          result appended as a                              │
+                          {"role": "tool"} message                          │
+                                    │                                       │
+                                    ▼                                       │
+                       second Ollama call, now with                         │
+                       the tool result in context                           │
+                                    │                                       │
+                                    └───────────────┬───────────────────────┘
+                                                    ▼
+                                        print(f"assistant: {answer}")
 ```
 
-There's no LLM, no tool-calling, and no TTS in this flow yet — that's Phase 2+.
-Right now the only job is: prove speech reliably becomes accurate text.
+TTS (speaking the answer aloud) is Phase 4 — for now the final answer is printed.
+
+## The two-call pattern, and why
+
+`llm.run()` calls Ollama up to **twice** per utterance. The first call sends your
+text plus every tool schema; the model either answers directly (done — one call)
+or replies with a `tool_calls` list instead of prose. In that second case we run
+the tool locally, append its output as a `{"role": "tool"}` message, and call
+Ollama *again* so the model can turn the raw result into a sentence.
+
+That second call is what separates `"Sunday, August 16, 2026 at 01:02 AM"` from
+"It's just after 1am on Sunday" — without it we'd only have the tool's raw return
+value and no natural-language answer. It also means a tool's return value should be
+plain readable text, since the model reads it as context.
 
 ## Threading model
 
@@ -79,7 +116,7 @@ Right now the only job is: prove speech reliably becomes accurate text.
 |---|---|---|
 | Main thread | blocks on `threading.Event().wait()` | keeps the process alive; Ctrl+C to quit |
 | `keyboard` listener thread | hotkey press/release callbacks | provided by the `keyboard` library; callbacks are kept tiny (just start/stop the recorder) |
-| Worker thread (one per utterance) | `transcriber.transcribe()` | transcription takes real time (GPU work) — running it on the hotkey thread would make the *next* key press feel laggy |
+| Worker thread (one per utterance) | `transcriber.transcribe()` → `llm.run()` → tool execution | transcription and the LLM round-trips take real time — running them on the hotkey thread would make the *next* key press feel laggy |
 
 ## GPU pinning — the one invariant to preserve
 
@@ -92,12 +129,112 @@ is why `transcriber.py` passes `device_index=0` — that's intentional, not a bu
 If the GPU setup ever changes, update `gpu.cuda_visible_devices` in
 `config/default_config.json` (get UUIDs from `nvidia-smi -L`).
 
+**Known gap:** this pinning only covers *this Python process*. Ollama runs as a
+separate process started outside the app, so it never sees our
+`CUDA_VISIBLE_DEVICES` and picks its own GPU. In practice it favors the card with
+the most free VRAM — the 3060 — so it lands correctly today, but that's Ollama's
+heuristic, not our guarantee. `echo-type` solved this with an `ollama_boot.py`
+that launches its own pinned server; porting that is deferred to a polish phase.
+Verify with `nvidia-smi` if it ever matters.
+
+## search_files
+
+Read-only, and scoped to the folders in `config/default_config.json` →
+`tools.search_files.roots`. Two things about this machine specifically:
+
+- **`C:\Users\tyson\Documents` is an empty stub** — OneDrive redirected the real
+  Desktop and Documents into `C:\Users\tyson\OneDrive`. Pointing the search there
+  is why it found nothing at first. The configured roots are OneDrive and
+  Downloads.
+- **Matching is per-word, not one literal substring.** Every word in the query has
+  to appear somewhere in the file name, in any order. Spoken queries are naturally
+  multi-word ("my tyson resume") while real file names glue words together with
+  underscores and dates (`Tyson_Tsay_Resume_SpaceX.pdf`), so a single-substring
+  match missed almost everything.
+
+It matches **file names only, never file contents** — the schema description says
+so explicitly, because an earlier vaguer wording let the model tell the user it had
+searched "files containing the word budget", which was not what happened.
+
+## The open_app allowlist
+
+`open_app()` can only launch something listed in `config/default_config.json` →
+`tools.open_app`. It never builds a path itself and never touches a shell, so the
+worst case for a misheard or hallucinated app name is "Unknown app", not a
+surprise process. Each value is one of two shapes:
+
+| Shape | Use when | Example |
+|---|---|---|
+| A string | The app is a normal `.exe` you can point at | `"chrome": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"` |
+| A list (command + args) | Launching needs arguments | `"echotype": ["C:\\GitHub\\echo-type\\.venv\\Scripts\\pythonw.exe", "C:\\GitHub\\echo-type\\main.py"]` |
+
+**Microsoft Store apps (Claude, Spotify) are the case that forces the list shape.**
+They have no stable `.exe` path — their `WindowsApps` folder is permission-locked
+and the version number is baked into the path, so it breaks on every update.
+Launch them by app ID instead: `["explorer.exe", "shell:AppsFolder\\<AppID>"]`.
+Get the ID from PowerShell with `Get-StartApps`.
+
+Two conveniences worth knowing, both in `tools.open_app()`:
+
+- **Names are matched case-insensitively**, and if there's no exact match it falls
+  back to an *unambiguous* prefix match — so "open GitHub" finds the `github
+  desktop` entry, while a vague `"c"` is refused rather than picking blindly
+  between calculator/chrome/claude.
+- **The schema is built from the config** (`build_open_app_schema()`), so the app
+  list the model is told about can't drift from the list it's actually allowed to
+  open. Adding a line to the config is genuinely all it takes.
+
+### Schema wording is behaviour, not decoration
+
+The `open_app` parameter description first read *"The app to open. Must be one
+of: &lt;list&gt;"*. That reads as sensible and is actively harmful: the model treated
+it as "always pick something from this list", so **"Open Discord" launched VS Code
+or Claude instead — 9 times out of 15 measured attempts.** Rewriting it to tell the
+model to pass the requested name through verbatim and never substitute took that
+to **0 of 15**, with installed apps still recognised 9/9.
+
+Two takeaways for future tools:
+
+1. A parameter description is an *instruction the model follows*, not a comment.
+   Wording that implies "always choose from these" invites confident wrong answers
+   when nothing matches. Leave the model a way to express "what you asked for
+   isn't here."
+2. An `enum` is not a safety mechanism here — Ollama doesn't enforce it, so it only
+   applies the same "pick from this list" pressure without any guarantee. The real
+   guarantee is `open_app()` only running commands already written in the config.
+
+Both failure modes were caught by looping the same prompt several times rather
+than trying it once. Tool-calling behaviour is non-deterministic, so a single
+successful test proves very little — this is the schema-tuning cost the roadmap's
+risk section warned about.
+
+## Adding a new tool
+
+Three edits, all small — this is the pattern to copy for Phase 3's tools:
+
+1. In `tools.py`, write the function **and** its schema right next to each other.
+   Give it type hints, and make the schema's `description` genuinely describe what
+   it does — that text is the *only* thing the model sees when deciding whether to
+   call it. Return plain readable text, since the model reads the result back.
+2. Add the schema to `TOOL_SCHEMAS` at the bottom of `tools.py`.
+3. Add a line to `_build_dispatch_table()` in `llm.py` mapping the tool's name to
+   a callable. If it needs config (paths, allowlists), bind `cfg` there via the
+   lambda, the way `open_app` and `search_files` do.
+
+Anything with real side effects (Phase 3's `run_shell_command`, `send_text_request`,
+calendar writes) additionally needs a confirmation step before it executes — see
+CLAUDE.md's non-negotiable safety rules.
+
 ## Where to change what
 
 | I want to... | Touch |
 |---|---|
 | Change the hotkey | `config/default_config.json` → `hotkeys.dictate` |
 | Change the whisper model size/accuracy tradeoff | `config/default_config.json` → `whisper.model` (`tiny`/`base`/`small`/`medium`/...) |
+| Let the assistant open a new app | `config/default_config.json` → `tools.open_app` (see "The open_app allowlist" below; no code change needed) |
+| Change where file search looks | `config/default_config.json` → `tools.search_files.roots` (a list; add or remove folders) |
+| Change the LLM or point at a different Ollama | `config/default_config.json` → `llm.model` / `llm.ollama_url` |
+| Add a brand-new tool | See "Adding a new tool" above — `tools.py` + `llm.py` |
 | Tune hallucination filtering | `src/assistant/transcriber.py` → `_KNOWN_HALLUCINATIONS` + the threshold values in config |
-| Change what happens after transcription | `main.py` → `_transcribe_and_print()` (this is where Phase 2 will plug in the LLM instead of just printing) |
+| Change what happens after transcription | `main.py` → `_handle_utterance()` |
 | Change the mic/recording behavior | `src/assistant/audio.py` |

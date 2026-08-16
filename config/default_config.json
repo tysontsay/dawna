@@ -25,5 +25,25 @@
     "model": "qwen2.5:7b-instruct",
     "ollama_url": "http://127.0.0.1:11434",
     "_comment": "qwen2.5:7b-instruct reports tool-calling support ('capabilities': ['completion', 'tools'] via /api/tags). Confirmed pulled and reachable as of the Phase 0 check."
+  },
+  "tools": {
+    "open_app": {
+      "calculator": "C:\\Windows\\System32\\calc.exe",
+      "explorer": "C:\\Windows\\explorer.exe",
+      "chrome": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "vscode": "C:\\Users\\tyson\\AppData\\Local\\Programs\\Microsoft VS Code\\bin\\code.cmd",
+      "github desktop": "C:\\Users\\tyson\\AppData\\Local\\GitHubDesktop\\GitHubDesktop.exe",
+      "claude": ["explorer.exe", "shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude"],
+      "spotify": ["explorer.exe", "shell:AppsFolder\\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"],
+      "echotype": ["C:\\GitHub\\echo-type\\.venv\\Scripts\\pythonw.exe", "C:\\GitHub\\echo-type\\main.py"],
+      "_comment": "Fixed allowlist: open_app() can ONLY launch something listed here. A value is either a single path (string) or a full command with arguments (list). Microsoft Store apps (Claude, Spotify) have no launchable .exe path - their WindowsApps folder is permission-locked and version-stamped - so they launch by app ID via explorer.exe (get IDs from 'Get-StartApps' in PowerShell). EchoType is a Python app, so it needs its venv interpreter plus the script. To add an app, add a line here; no code changes needed."
+    },
+    "search_files": {
+      "roots": [
+        "C:\\Users\\tyson\\OneDrive",
+        "C:\\Users\\tyson\\Downloads"
+      ],
+      "_comment": "search_files() only looks inside these folders (recursively). OneDrive is where the real Desktop and Documents live on this machine - the local C:\\Users\\tyson\\Documents is an empty stub because OneDrive redirected it. Scoping to these keeps searches fast and avoids surfacing AppData/cache noise."
+    }
   }
 }

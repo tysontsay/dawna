@@ -1,7 +1,4 @@
-"""Phase 1: mic capture -> hotkey-triggered transcription -> console print.
-
-No LLM involved yet — this just proves the STT pipeline works end to end
-before Phase 2 wires it into the tool-calling loop.
+"""Phase 2: mic capture -> transcription -> Ollama tool-calling loop -> console print.
 
 Run from the repo root:
 
@@ -17,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from assistant import gpu  # noqa: E402
+from assistant import gpu, llm  # noqa: E402
 from assistant.audio import Recorder  # noqa: E402
 from assistant.config import load_config  # noqa: E402
 from assistant.hotkeys import HotkeyManager  # noqa: E402
@@ -49,9 +46,11 @@ def main() -> None:
             return
         audio = recorder.stop()
         print("Transcribing...")
-        # Off the keyboard-hook thread so a slow transcription never delays
-        # the next key press being recognized.
-        threading.Thread(target=_transcribe_and_print, args=(transcriber, audio), daemon=True).start()
+        # Off the keyboard-hook thread so a slow transcription/tool call
+        # never delays the next key press being recognized.
+        threading.Thread(
+            target=_handle_utterance, args=(transcriber, audio, cfg), daemon=True
+        ).start()
 
     hotkeys = HotkeyManager(cfg, on_start=on_start, on_stop=on_stop)
     hotkeys.start()
@@ -67,15 +66,17 @@ def main() -> None:
             recorder.stop()
 
 
-def _transcribe_and_print(transcriber: Transcriber, audio) -> None:
+def _handle_utterance(transcriber: Transcriber, audio, cfg: dict) -> None:
     try:
         text = transcriber.transcribe(audio)
-        if text:
-            print(f"> {text}")
-        else:
+        if not text:
             print("(nothing transcribed — too short, silence, or filtered)")
+            return
+        print(f"> {text}")
+        answer = llm.run(text, cfg)
+        print(f"assistant: {answer}")
     except Exception:
-        log.exception("Transcription failed")
+        log.exception("Pipeline failed")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,10 @@
 - Define 2–3 simple local tools to start (small surface area, easy to debug):
   - `open_app(name)` — launches an application
   - `get_current_time()` — trivial, good for testing the loop end-to-end
-  - `search_files(query)` — searches a folder on your machine
+  - ~~`search_files(query)` — searches a folder on your machine~~ — **deprioritized.**
+    Built and working (name-based search over OneDrive + Downloads), but not
+    useful enough day-to-day to be worth further investment. Left registered and
+    usable; just no longer a deliverable or something to keep tuning.
 - Wire transcribed text → Ollama chat call with `tools` defined → parse tool_call response → execute the matching Python function → (optionally) speak/print the result.
 - This is the core "agent loop": transcribe → model decides tool or plain answer → execute → respond.
 

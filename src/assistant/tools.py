@@ -1,16 +1,17 @@
-"""Phase 2 tools: one function + one JSON schema each, kept side by side so
-they can't drift apart. The schema is the ONLY thing the model ever sees of
-a tool - it has no access to the Python source, just the name/description/
-parameters below, so it has to be an accurate description of what the
-function actually does and expects.
+"""The assistant's tools: one function + one JSON schema each, kept side by
+side so they can't drift apart. The schema is the ONLY thing the model ever
+sees of a tool - it has no access to the Python source, just the name/
+description/parameters below, so it has to be an accurate description of what
+the function actually does and expects.
 
-build_tool_schemas() and dispatch() are what llm.py needs to wire these into
-an Ollama chat call: the schemas go in the `tools` param of the request, and
-dispatch() runs whichever one the model asks for by name.
+build_tool_schemas() is what llm.py passes to Ollama's `tools` param, and
+llm.py's dispatch table maps each tool name back to the function here.
 """
 
 import datetime
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -177,10 +178,97 @@ def build_open_app_schema(cfg: dict) -> dict:
     }
 
 
+# --- web search -----------------------------------------------------------
+
+
+def web_search(query: str, cfg: dict) -> str:
+    """Answer a question that needs current information, by handing it to the
+    Claude Code CLI in headless mode ("-p" = print: one prompt in, an answer
+    out, no interactive session).
+
+    Chosen over a search API because Claude *synthesises* an answer instead of
+    returning a list of links - which is what we want to read (and later
+    speak) back. It reuses the existing Claude subscription rather than
+    needing a new API key.
+
+    This is the only tool that sends anything off this machine.
+    """
+    settings = cfg["tools"]["web_search"]
+
+    cli = shutil.which(settings["cli"])
+    if cli is None:
+        return (
+            f"Web search is unavailable: the {settings['cli']!r} CLI was not "
+            "found on PATH."
+        )
+
+    # A list, never shell=True: the query is passed as one argv element, so a
+    # misheard phrase full of quotes or ampersands is just text, not commands.
+    command = [cli, "-p", query, "--allowedTools", settings["allowed_tools"]]
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            # Without this, Windows decodes the CLI's output using the legacy
+            # system codepage (cp1252) and mangles anything non-ASCII - "74°F"
+            # came back as "74?F". errors="replace" keeps a bad byte from
+            # raising mid-search.
+            encoding="utf-8",
+            errors="replace",
+            timeout=settings["timeout_seconds"],
+            # Run somewhere neutral. Claude Code reads a CLAUDE.md from its
+            # working directory, so launching it inside this repo would make
+            # it follow *this project's* instructions - it really did answer a
+            # test query with "Hi Tyson" before this was set.
+            cwd=tempfile.gettempdir(),
+        )
+    except subprocess.TimeoutExpired:
+        return f"Web search timed out after {settings['timeout_seconds']}s."
+    except OSError as exc:
+        return f"Web search could not start: {exc}"
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()[:300]
+        return f"Web search failed: {detail or 'no error output'}"
+
+    answer = result.stdout.strip()
+    return answer or "Web search returned nothing."
+
+
+WEB_SEARCH_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "web_search",
+        "description": (
+            "Look something up on the internet and get an answer back. Use this "
+            "for anything you do not already know or that changes over time - "
+            "news, weather, prices, sports results, recent events, or facts you "
+            "are unsure about. Takes about 15 seconds, so prefer answering "
+            "directly when you already know the answer."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "What to look up, as a clear self-contained question"
+                    ),
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
 def build_tool_schemas(cfg: dict) -> list[dict]:
     """Every tool schema, ready to pass to Ollama's `tools` parameter."""
     return [
         GET_CURRENT_TIME_SCHEMA,
         SEARCH_FILES_SCHEMA,
         build_open_app_schema(cfg),
+        WEB_SEARCH_SCHEMA,
     ]

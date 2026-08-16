@@ -26,6 +26,7 @@ def _build_dispatch_table(cfg: dict) -> dict:
         "get_current_time": lambda: tools.get_current_time(),
         "search_files": lambda query: tools.search_files(query, cfg),
         "open_app": lambda name: tools.open_app(name, cfg),
+        "web_search": lambda query: tools.web_search(query, cfg),
     }
 
 

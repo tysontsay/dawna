@@ -57,10 +57,15 @@ This project is being built incrementally. **Do not jump ahead to a later phase'
 - [x] **Phase 2 — Basic tool-calling loop.** Transcribed text → Ollama chat call (with `tools` defined) → parse `tool_calls` → execute matching Python function → feed the result back → print the final answer. Lives in `src/assistant/llm.py` (the loop) and `src/assistant/tools.py` (the tools). Verified by voice: `open_app` launches the allowlisted apps, `get_current_time` round-trips, and non-tool questions are answered directly.
   - `search_files(query)` is **deprioritized** — built and working, but not useful enough day-to-day to keep investing in. Left registered; don't spend time tuning it.
   - Two bugs found and fixed here, both worth remembering: a `"Must be one of: <list>"` parameter description made the model substitute a random allowlisted app 9/15 times when asked for one it didn't have, and `search_files` was pointed at an empty OneDrive-redirected `Documents` stub. Both were only caught by repeating the same prompt — **tool-calling is non-deterministic, so one passing test proves very little.**
-- [ ] **Phase 3 — Expand toolset.** Add `create_calendar_event`, `run_shell_command` (sandboxed/allowlisted), `web_search`, `send_text_request`. Any tool with side effects (sending something, running shell commands, deleting/modifying files) must prompt for user confirmation before executing.
-- [ ] **Phase 4 — TTS.** Wire model/tool responses through Piper for spoken output.
-- [ ] **Phase 5 — Wake word (optional/stretch).** Add openWakeWord for passive listening.
-- [ ] **Phase 6 — Polish.** Short-term conversation memory, config-driven tool registration, packaging as a background service.
+- [ ] **Phase 3 — Expand toolset.** Scope revised by the project owner after using Phases 1–2:
+  - `web_search(query)` — delegates to the Claude Code CLI in headless mode (`claude -p "<query>" --allowedTools "WebSearch"`), not a search API. Claude synthesises an answer rather than returning links, and it reuses the existing subscription instead of a new API key. Runs **without confirmation** (owner's call) even though it is the first thing here that sends data off the machine — so note that every search transmits the spoken query to Anthropic.
+  - More `open_app` entries (Steam and Notion added; config-only).
+  - **Dropped:** `run_shell_command` (not needed — also removes the riskiest surface in the project), volume control (built with `pycaw` and working, then cut as unwanted), `create_calendar_event`, `send_text_request`.
+  - **Note:** with the shell tool dropped and web search unconfirmed, no Phase 3 tool currently has irreversible side effects, so the confirmation step has nothing left to gate. Build it when a tool actually needs it, not before.
+- [ ] **Phase 4 — Claude connector tools + UI mockup.** `claude mcp list` confirmed Gmail, Google Drive, and Google Calendar are connected and healthy at the *account* level (not per-app), so the same headless-CLI pattern as `web_search` works here, pointed at a different `--allowedTools` value. `create_calendar_event` (and similar) is the first tool that genuinely needs the confirmation step — it writes to a real calendar, which the Safety Rules below already name explicitly. UI mockup is Tyson's to provide; not something to design from scratch.
+- [ ] **Phase 5 — TTS.** Wire model/tool responses through Piper for spoken output. *(Renumbered from Phase 4 to make room for connector tools — not dropped.)*
+- [ ] **Phase 6 — Wake word (optional/stretch).** Add openWakeWord for passive listening.
+- [ ] **Phase 7 — Polish.** Short-term conversation memory, config-driven tool registration, packaging as a background service.
 
 ## Safety Rules (non-negotiable)
 

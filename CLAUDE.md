@@ -8,8 +8,11 @@ A local, privacy-preserving voice assistant that:
 1. Transcribes speech to text locally (reusing an existing Wispr Flow clone pipeline)
 2. Sends the transcribed text to a local LLM (via Ollama) with a defined set of tools
 3. Lets the model decide whether to respond in plain text or call a tool (open an app, search files, run a command, etc.)
-4. Executes the requested tool in Python, optionally asks for confirmation on risky actions
-5. Speaks the result back via local text-to-speech
+4. Executes the requested tool in Python, asking for confirmation on actions with real side effects
+5. Shows the answer in the overlay card (and prints it to the console)
+
+**It is a push-to-talk, read-the-answer assistant — not a talking one.** No spoken
+output and no wake word: see "Explicitly not doing" below before proposing either.
 
 Everything runs locally — no cloud APIs for the core loop. This is a learning project as well as a portfolio piece, so code should be clean and well-commented, not just functional.
 
@@ -37,16 +40,23 @@ I'm a junior developer building this to learn agentic tool-calling patterns, not
 |---|---|---|
 | STT (speech-to-text) | faster-whisper (`small`, float16, GPU) | Ported from the `echo-type` Wispr Flow clone project (`C:\GitHub\echo-type`) |
 | LLM + tool-calling | Ollama, model: `qwen2.5:7b-instruct` | Confirmed working locally, tool-calling verified |
-| TTS (text-to-speech) | Piper | CPU-based, to leave GPU free for the LLM |
-| Wake word (later phase) | openWakeWord | Not yet implemented |
+| Overlay UI | PySide6 (Qt) | Frameless never-takes-focus card. Was tkinter first; swapped because tkinter can't do rounded corners, shadows, or decent text rendering — see docs/BUGS.md |
 | Language | Python | |
 
-## Codebase Map
+There is deliberately no TTS row and no wake-word row — see "Explicitly not doing".
 
-[docs/CODEBASE.md](docs/CODEBASE.md) is the map of the code as it exists today — directory
-layout, data flow, threading model, "where to change what." **Keep it up to date**: any
-change that adds, removes, renames, or rewires a module should update this file in the
-same change, not as a follow-up.
+## Codebase Map, Roadmap, Bug Log
+
+- [docs/CODEBASE.md](docs/CODEBASE.md) is the map of the code as it exists today — directory
+  layout, data flow, threading model, "where to change what." **Keep it up to date**: any
+  change that adds, removes, renames, or rewires a module should update this file in the
+  same change, not as a follow-up.
+- [docs/local-voice-assistant-roadmap.md](docs/local-voice-assistant-roadmap.md) is the original
+  phase-by-phase plan and time estimates. The checklist below is the current status; that file
+  is the planning detail behind it.
+- [docs/BUGS.md](docs/BUGS.md) has the full story behind every bug referenced below — symptom,
+  root cause, fix, and whether it's actually been verified live. This file only keeps one-line
+  summaries so the phase checklist stays scannable.
 
 ## Build Phases
 
@@ -55,17 +65,116 @@ This project is being built incrementally. **Do not jump ahead to a later phase'
 - [x] **Phase 0 — Model & tool-calling proof of concept.** `qwen2.5:7b-instruct` is pulled via Ollama and reports `"capabilities": ["completion", "tools"]`. Verified in `scripts/check_tool_calling.py`: a weather prompt correctly triggers a `get_weather(city="Tokyo")` tool call, and a math prompt correctly gets answered directly with no tool call.
 - [x] **Phase 1 — STT pipeline.** Ported from `echo-type`: hold-to-talk hotkey (Right Ctrl) triggers mic capture → faster-whisper transcription (with `vad_filter` trimming silence within the clip, not triggering the recording) → console print. No LLM involved yet. Verified on hardware: GPU pinning confirmed to the RTX 3060, silence/short holds correctly filtered with no hallucination, and full natural sentences transcribed accurately (e.g. "Hopefully you have everything you need to run this code properly.").
 - [x] **Phase 2 — Basic tool-calling loop.** Transcribed text → Ollama chat call (with `tools` defined) → parse `tool_calls` → execute matching Python function → feed the result back → print the final answer. Lives in `src/assistant/llm.py` (the loop) and `src/assistant/tools.py` (the tools). Verified by voice: `open_app` launches the allowlisted apps, `get_current_time` round-trips, and non-tool questions are answered directly.
-  - `search_files(query)` is **deprioritized** — built and working, but not useful enough day-to-day to keep investing in. Left registered; don't spend time tuning it.
-  - Two bugs found and fixed here, both worth remembering: a `"Must be one of: <list>"` parameter description made the model substitute a random allowlisted app 9/15 times when asked for one it didn't have, and `search_files` was pointed at an empty OneDrive-redirected `Documents` stub. Both were only caught by repeating the same prompt — **tool-calling is non-deterministic, so one passing test proves very little.**
-- [ ] **Phase 3 — Expand toolset.** Scope revised by the project owner after using Phases 1–2:
-  - `web_search(query)` — delegates to the Claude Code CLI in headless mode (`claude -p "<query>" --allowedTools "WebSearch"`), not a search API. Claude synthesises an answer rather than returning links, and it reuses the existing subscription instead of a new API key. Runs **without confirmation** (owner's call) even though it is the first thing here that sends data off the machine — so note that every search transmits the spoken query to Anthropic.
+  - `search_files(query)` was **deprioritized** here — built and working, but not useful enough day-to-day. **Un-deprioritized on 2026-08-17** and expanded into full file management; see Phase 5. The diagnosis of why it went cold: it was a *dead end*, returning raw paths you still had to go open by hand. Secondary issues (still open): filename-only matching, no recency ranking, and an unbounded recursive walk.
+  - Two bugs found and fixed here — the `open_app` substitution bug and `search_files`'s empty-folder bug, see docs/BUGS.md. **Lesson that keeps mattering: tool-calling is non-deterministic, so one passing test proves very little.**
+- [x] **Phase 3 — Expand toolset.** Scope revised by the project owner after using Phases 1–2:
+  - `web_search(query)` — delegates to the Claude Code CLI in headless mode (`claude -p "<query>" --allowedTools "WebSearch,WebFetch"`), not a search API. Claude synthesises an answer rather than returning links, and it reuses the existing subscription instead of a new API key. Runs **without confirmation** (owner's call) even though it is the first thing here that sends data off the machine — so note that every search transmits the spoken query to Anthropic. Two bugs found and fixed during development (stale weather data, a Windows newline quirk breaking `--allowedTools`) — see docs/BUGS.md.
   - More `open_app` entries (Steam and Notion added; config-only).
-  - **Dropped:** `run_shell_command` (not needed — also removes the riskiest surface in the project), volume control (built with `pycaw` and working, then cut as unwanted), `create_calendar_event`, `send_text_request`.
-  - **Note:** with the shell tool dropped and web search unconfirmed, no Phase 3 tool currently has irreversible side effects, so the confirmation step has nothing left to gate. Build it when a tool actually needs it, not before.
-- [ ] **Phase 4 — Claude connector tools + UI mockup.** `claude mcp list` confirmed Gmail, Google Drive, and Google Calendar are connected and healthy at the *account* level (not per-app), so the same headless-CLI pattern as `web_search` works here, pointed at a different `--allowedTools` value. `create_calendar_event` (and similar) is the first tool that genuinely needs the confirmation step — it writes to a real calendar, which the Safety Rules below already name explicitly. UI mockup is Tyson's to provide; not something to design from scratch.
-- [ ] **Phase 5 — TTS.** Wire model/tool responses through Piper for spoken output. *(Renumbered from Phase 4 to make room for connector tools — not dropped.)*
-- [ ] **Phase 6 — Wake word (optional/stretch).** Add openWakeWord for passive listening.
-- [ ] **Phase 7 — Polish.** Short-term conversation memory, config-driven tool registration, packaging as a background service.
+  - **Dropped:** `run_shell_command` (not needed — also removes the riskiest surface in the project), volume control (built with `pycaw` and working, then cut as unwanted), `send_text_request`.
+  - **Note:** with the shell tool dropped and web search unconfirmed, no Phase 3 tool had irreversible side effects yet, so the confirmation step had nothing left to gate at the time. `create_calendar_event` became that tool in Phase 4.
+  - **Gap found live and fixed:** `main.py` had no single-instance guard — see docs/BUGS.md.
+- [ ] **Phase 4 — Claude connector tools + UI.** Tools built in `src/assistant/tools.py`, reusing the `web_search` headless-CLI pattern via a new shared `_run_headless_claude()` helper (also refactored `web_search` onto it): `calendar_events`, `gmail_search`, `notion_search` (read-only) and `create_calendar_event`/`delete_calendar_event` (write — the tools needing the confirmation step the Safety Rules have required since Phase 0; gated by an injected `confirm` callable, defaulting to `tools.DEFAULT_CONFIRM`, a blocking console `y/n` — Phase 4b below replaces that default with a real clickable button).
+  - **Outage found mid-build:** re-running `claude mcp list` while writing these tools showed Gmail/Drive/Calendar (and Notion, Canva, HubSpot, trainual) all `Needs authentication`, matching the desktop app reporting "Claude is temporarily unavailable" — an account-wide outage, not this project's code. Resolved on its own later the same session.
+  - **Verified live, first try — including through the real tool-calling loop, not just direct calls:** once the outage cleared, `calendar_events` and `gmail_search` were each tested two ways: calling the Python function directly, and feeding real prompts through `llm.run()` (the actual function `main.py` calls). Both fired correctly and the guessed `--allowedTools` MCP names were right on the first try.
+  - **Bug found live and fixed: `calendar_events` called a busy day empty.** "What am I doing next Sunday" answered *"August 23rd is empty"* with a real `Work` shift on it. Not the CLI, the connection, or date parsing — the Calendar MCP tool's own description tells callers *not* to specify time constraints and recommends `pageSize: 10`, so the day asked about fell onto page 2 and was never fetched. Fixed with `_CALENDAR_LOOKUP_INSTRUCTION` (bound the query by date, follow `nextPageToken`, only call a day free after a bounded query for *that day* came back empty), applied to `delete_calendar_event` too. **Re-verified live with the same query.** Full story in docs/BUGS.md — the generalizable lesson is that a tool reporting *nothing exists* deserves extra suspicion.
+  - **`drive_search` was built, tested, and dropped** after `llm.run()` testing found Ollama wouldn't reliably call it — see docs/BUGS.md.
+  - **Bug found live and fixed, not yet re-verified:** the first real write test created duplicate calendar events. Fixed with an explicit no-duplicate instruction — full story in docs/BUGS.md. Do another real spoken "create an event" test before checking this phase off, and clean up the 2 duplicate "Work" events on Aug 19/20 if that hasn't happened yet.
+  - **`delete_calendar_event` added later, untested live.** Same confirmation-gated shape as `create_calendar_event`, plus search/list tools so it can find the event to delete. Biased toward refusing rather than guessing when a description is ambiguous — deleting the wrong event is much harder to undo than creating an unwanted one. Only exercised through the confirmation-decline path so far; verify against a disposable test event before trusting it on anything real. See docs/CODEBASE.md.
+  - **`notion_search` added later, verified live (mostly).** Read-only search/fetch/recent-pages/database-query, same shape as `gmail_search`. Tested both directly and through `llm.run()`: correct answers on 3 of 4 calls (including a detailed "what did I edit in Notion recently" summary); the other 2 came back reporting an internal Notion-side search timeout rather than a wrong answer or a crash. Not a bug in this project's code — see docs/BUGS.md for the full writeup. Usable now; revisit the timeout/retry mitigation there if it recurs.
+  - **Considered and deferred, then built anyway in Phase 5:** answering the confirmation by voice instead of a click. Turned out **not** to need conversation memory after all — the pending action is held as a blocked worker thread (`UiBridge.confirm()`), not conversation state, so it needed no new state at all. See `src/assistant/voice_confirm.py` and the Phase 5 note below.
+- [ ] **Phase 4b — Real overlay UI, built from the mockup above.** Tyson reviewed a visual-only mockup (an interactive Claude Artifact modeled on `echo-type`'s mic overlay) through two rounds of feedback, then asked for the real thing. New `src/assistant/ui/` package (`theme.py`, `overlay.py`, `bridge.py`, `response_window.py`): a frameless never-takes-focus card, styled with a deliberately different palette from `echo-type`'s (warm carbon/bone chassis, four fixed "lamp" colors meaning state — vermilion/pewter/sodium/jade), extended with two things `echo-type` never needed: answer text shown in the card, and a clickable Confirm/Cancel gate replacing the console `y`/`n` for `create_calendar_event`/`delete_calendar_event`. Full mechanism writeup in `docs/CODEBASE.md`'s "Overlay UI (Phase 4b)" section.
+  - **Built on PySide6 (Qt), after a tkinter version was built and rejected.** tkinter shipped with Python and echo-type uses it, but two rounds of visual fixes still looked cheap — the gap was a framework ceiling (no shadows, no true rounded corners, no letter-spacing, crude text rendering), not a tuning problem. **New ~100MB dependency**, in `requirements.txt`. Full story in docs/BUGS.md.
+  - **No idle state, by Tyson's explicit call.** The window doesn't exist on screen until the hotkey goes down — appears already recording, never a blank pop-in.
+  - **Mouse-click-only for the confirm gate, also Tyson's call.** Mouse clicks reach a no-activate window; keystrokes don't. Keyboard-driven Y/N is a real second mechanism (a temporary key hook, installed only while a confirmation is pending) and was deliberately deferred, not blocked by anything built here.
+  - **"Open in window" for long answers** — a genuinely separate subprocess (`response_window.py`), mirroring `echo-type`'s own fallback popup pattern; clicking it also dismisses the card. Truncation is a character-count heuristic (`TRUNCATE_CHARS`), not real text measurement.
+  - **Three bugs found by Tyson using it, all fixed:** the model denying its own tool results (root cause: `llm.py` had no system prompt at all — never really a UI bug), no loading state after clicking Confirm (panel sat frozen for 30-60s), and two mic glyphs rendering at once because the window wasn't shrinking when a panel hid, leaving stale pixels under a translucent background. All three in docs/BUGS.md.
+  - **`processing` and `working` are separate states**, at Tyson's request: `processing` is the ~1-2s transcribe-and-decide blip; `working` means a tool is actually running (30-60s for connector tools) and names what it's doing. `llm.run()` gained an `on_tool` callback for this.
+  - **Sized down** after first real use — it takes noticeably less screen now (confirm state went 511×261 → 409×207) with the same visual quality.
+  - **Verified:** every state screenshotted and reviewed; confirm round-trip (worker thread blocking on `threading.Event()` while `app.exec()` runs on the main thread) correct for Confirm → `True`, Cancel → `False`, and an unanswered confirm → `False` on timeout; the post-confirm loading state; open-in-window spawning the subprocess and dismissing the card; the response window subprocess; `main.py` starting cleanly with GPU pinned and hotkey registered.
+  - **Not yet verified:** that the window never steals focus from whatever app was focused before the hotkey, and the full voice→transcribe→tool→overlay path with real speech. Needs Tyson to test live.
+- [ ] **Phase 5 — Polish & memory.** Config-driven tool registration, packaging as a
+  background service. *(Renumbered from Phase 6/7 after wake word and TTS were dropped.)*
+  - **File management — built, not yet verified live.** `search_files` un-deprioritized at
+    Tyson's request (2026-08-17) and extended with `open_file` (not gated — non-destructive)
+    plus `rename_file`/`move_file`/`delete_file` (gated). **This deliberately adds back a
+    destructive surface Phase 3 removed** when `run_shell_command` was dropped, so the safety
+    model is the substance here, not the tools:
+    - **`tools._resolve_managed_path()` is the hard guarantee**, enforced in Python against
+      `config` → `tools.manage_files.roots` — a *separate* list from `search_files.roots`, so
+      widening what you can search never silently widens what can be deleted. `resolve()`
+      before `is_relative_to()`, which is what defeats `..`/symlink/junction escapes. Same
+      lesson as the `open_app` bug: schema wording only pressures the model, it never binds.
+    - **Nothing is ever deleted — there is no delete in this project.** `delete_file` *moves*
+      the file to a review folder (`config` → `tools.quarantine.folder`, default
+      `C:\Users\tyson\Assistant Review`) which Tyson empties by hand. His call, replacing a
+      Recycle Bin version built an hour earlier, and the better shape: **containment can't
+      catch the realistic failure**, which is the model picking the wrong file *inside* the
+      roots. Quarantine makes that cost nothing. It also dropped a dependency (`send2trash`,
+      no longer used — uninstallable) and sidesteps Windows bypassing the Recycle Bin for
+      oversized files or drives where it's disabled. Files keep their original location as a
+      subpath, so the folder records where each came from; same-name collisions keep both
+      copies; quarantined files are hidden from `search_files`. Still **named** `delete_file`
+      on purpose — the name is the model's strongest matching signal for "delete this", and
+      this project has two logged bugs about the model not calling the right tool.
+    - **`open_file` refuses executables** — otherwise it restores the arbitrary-code-execution
+      surface `run_shell_command` was dropped to remove, and Downloads is a managed root.
+    - **Queued confirmations**, at Tyson's request: five actions produce five gates, each
+      labelled `(2 of 5)`. Needed a **multi-round tool loop** (`llm.MAX_TOOL_ROUNDS`) so
+      "find X then delete it" can chain — the old single-round loop couldn't express that.
+      Declining one gate does *not* cancel the rest; each is asked independently.
+    - **Verified:** 19 containment/refusal cases (`scripts/check_file_management.py`) and the
+      queue + multi-round behaviour against a scripted fake Ollama client
+      (`scripts/check_confirm_queue.py`). **Not verified live** — no real spoken file
+      operation yet, and Ollama's willingness to actually *call* these tools is unproven
+      (`drive_search` was dropped for exactly that reason). See docs/CODEBASE.md.
+  - **Spoken confirm answers — done, verification split.** `src/assistant/voice_confirm.py`
+    reads a spoken "confirm"/"cancel" as an answer to the Phase 4b gate. Turned out to need
+    no conversation memory at all — see the Phase 4 note above. Verified except for real
+    speech (still needs Tyson holding the key and talking) — see docs/CODEBASE.md.
+  - **Short-term conversation memory — built, one real bug found and partially fixed.**
+    `src/assistant/memory.py`'s `ConversationMemory` keeps a rolling window of the last
+    `max_turns` (config default 12) `(user_text, assistant_text)` pairs — never raw
+    tool-call/tool-result messages — and expires the whole buffer after
+    `idle_timeout_seconds` (config default 600 = 10 min) of no hotkey use. Wired into
+    `llm.run()` via a new `history` param and into `main.py`'s `_handle_utterance()`;
+    deliberately does **not** touch the confirm-gate path above. `scripts/check_memory.py`
+    covers eviction/ordering/idle-expiry with no GPU/Ollama/network.
+    - **Bug found live: memory suppressed tool re-calls, even when directly challenged.**
+      A calendar follow-up, and two "are you sure?" challenges, all got answered straight
+      from history with **no `Tool call:` log line at all** — see docs/BUGS.md. Fixed with a
+      `CRITICAL:` imperative added to `llm.py`'s `_SYSTEM_PROMPT`, and the fix was actually
+      **measured against the real local model** (not just asserted): reliably fixes both
+      "are you sure" cases (0-2/5 → 5/5), but a **plain rephrase of the same question stayed
+      at 0/5 across every wording tried — a known, open gap, not silently assumed fixed.**
+      Full investigation and numbers in docs/BUGS.md.
+    - **Side finding, also fixed and verified live:** the same log surfaced
+      `calendar_events` silently collapsing what turned out to be a duplicate calendar
+      event into one mention. `_CALENDAR_LOOKUP_INSTRUCTION` (`tools.py`) now asks it to
+      flag same-title/same-time events as likely duplicates instead — confirmed live on
+      the first retry, the overlay reported *"There's also another entry with a similar
+      title, so it might be a duplicate."* The duplicate Chris event itself still needs
+      manual cleanup in Google Calendar (`delete_calendar_event` will refuse to pick
+      between two identical matches, by design). See docs/BUGS.md.
+    - **Still needs:** a live spoken re-run of the "are you sure" sequence to confirm the
+      `_SYSTEM_PROMPT` fix holds through the real hotkey/UI path (only measured directly
+      against Ollama so far), and a decision on whether the plain-rephrase gap needs a
+      structural fix (not just prompt wording) before this item is checked off.
+
+## Explicitly not doing
+
+Both of these were on the roadmap and were **cut by Tyson on 2026-08-17**, after using
+the assistant through Phase 4b. Don't re-add either, or propose work that assumes them,
+without asking first.
+
+- ~~**TTS / spoken output** (Piper)~~ — not wanted. The overlay card already shows the
+  answer, and having it read aloud isn't the experience Tyson is after. This is why
+  `web_search` synthesising prose instead of returning links is now about *readability*,
+  not about having something to speak.
+- ~~**Wake word / always-on listening** (openWakeWord)~~ — not wanted. Push-to-talk
+  (hold Right Ctrl) is the intended and only trigger: "I seriously just want to be able
+  to click a button and talk." This also means the mic is never passively open, which is
+  a privacy win worth keeping. Practical consequence: the Phase 5 voice-confirm item
+  above still gets its second utterance from a hotkey hold, not from ambient listening.
 
 ## Safety Rules (non-negotiable)
 
@@ -76,7 +185,7 @@ This project is being built incrementally. **Do not jump ahead to a later phase'
 ## Code Conventions
 
 - One tool = one function, with a matching JSON schema block (name, description, parameters) kept next to its function definition, not in a separate file, so they can't drift out of sync.
-- Keep the STT, LLM/tool-loop, and TTS layers in separate modules so each can be tested independently.
+- Keep the STT, LLM/tool-loop, and UI layers in separate modules so each can be tested independently. `tools.py` never imports anything UI-related — a write tool takes an injected `confirm` callable instead, so it stays testable without a GUI (see `create_calendar_event`).
 - Use type hints on all tool functions — this also makes it easier to keep the JSON schema and the actual function signature in sync.
 
 ## Repository

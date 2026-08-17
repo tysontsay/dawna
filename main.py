@@ -1,4 +1,4 @@
-"""Phase 2: mic capture -> transcription -> Ollama tool-calling loop -> console print.
+"""Mic capture -> transcription -> Ollama tool-calling loop -> overlay + console.
 
 Run from the repo root:
 
@@ -7,6 +7,7 @@ Run from the repo root:
 Hold Right Ctrl, speak, release. Ctrl+C to quit.
 """
 
+import ctypes
 import logging
 import sys
 import threading
@@ -14,17 +15,71 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from assistant import gpu, llm  # noqa: E402
+from PySide6.QtCore import QTimer  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from assistant import gpu, llm, memory, voice_confirm  # noqa: E402
 from assistant.audio import Recorder  # noqa: E402
 from assistant.config import load_config  # noqa: E402
 from assistant.hotkeys import HotkeyManager  # noqa: E402
 from assistant.transcriber import Transcriber  # noqa: E402
+from assistant.ui import Overlay, UiBridge  # noqa: E402
 
 log = logging.getLogger(__name__)
+
+_instance_mutex = None  # module-level: releasing this would drop the lock
+
+# What the overlay says while each tool runs. Presentation text, so it lives
+# here at the wiring layer rather than in tools.py, which stays UI-agnostic.
+# The connector tools are the slow ones (30-60s via the headless Claude CLI),
+# which is the whole reason for naming the activity at all.
+_TOOL_ACTIVITY = {
+    "get_current_time": "Checking the time",
+    "search_files": "Searching your files",
+    "open_file": "Opening the file",
+    "delete_file": "Deleting the file",
+    "rename_file": "Renaming the file",
+    "move_file": "Moving the file",
+    "open_app": "Opening the app",
+    "web_search": "Searching the web",
+    "calendar_events": "Checking your calendar",
+    "create_calendar_event": "Creating the event",
+    "delete_calendar_event": "Deleting the event",
+    "gmail_search": "Searching your email",
+    "notion_search": "Searching Notion",
+}
+
+
+def _acquire_single_instance() -> bool:
+    """False if another copy of this assistant is already running.
+
+    Windows' keyboard hook lets multiple processes register the same hotkey,
+    so two instances would both react to one hold -- concurrent GPU
+    transcriptions and concurrent web_search calls competing for CPU/network.
+    Caught live during testing; see docs/CODEBASE.md.
+
+    Loaded with use_last_error=True and read back via ctypes.get_last_error(),
+    NOT a plain kernel32.GetLastError() call on the following line: any other
+    Win32 call on this thread between CreateMutexW returning and that later
+    call -- even one the Python/Qt runtime makes internally, not anything in
+    this file -- can silently overwrite the real error code before it's read.
+    use_last_error=True makes ctypes snapshot GetLastError() itself the
+    instant CreateMutexW returns, closing that race.
+    """
+    global _instance_mutex
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _instance_mutex = kernel32.CreateMutexW(None, False, "LocalVoiceAssistant_SingleInstance")
+    ERROR_ALREADY_EXISTS = 183
+    return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
+
+    if not _acquire_single_instance():
+        log.warning("Another instance of this assistant is already running -- exiting")
+        print("Another instance is already running. Exiting.")
+        return
 
     cfg = load_config()
     gpu.apply_gpu_pinning(cfg)  # must happen before any CUDA init
@@ -36,47 +91,139 @@ def main() -> None:
         input_device=cfg["audio"]["input_device"],
     )
     transcriber = Transcriber(cfg)
+    conversation = memory.ConversationMemory(cfg)
+
+    # From here on, anything touching the overlay from another thread MUST go
+    # through ui.post()/ui.confirm(), never call an Overlay method directly -
+    # see src/assistant/ui/bridge.py.
+    app = QApplication(sys.argv)
+    # Closing the response window (a separate process) or hiding the overlay
+    # must not end the app - it lives until Ctrl+C.
+    app.setQuitOnLastWindowClosed(False)
+    ui = UiBridge()
+    overlay = Overlay(level_source=lambda: recorder.level)
+    ui.overlay = overlay
 
     def on_start() -> None:
         recorder.start()
+        # A hold that starts while a confirmation is on screen means "I'm about
+        # to answer it out loud", so the gate stays up and only its mic row
+        # goes live. Using show_recording() here would replace the card with
+        # the compact recording row and you'd lose sight of what you're
+        # agreeing to mid-sentence.
+        if ui.is_confirm_pending():
+            ui.post(overlay.confirm_listening, True)
+        else:
+            ui.post(overlay.show_recording)
         print("Listening...")
 
     def on_stop() -> None:
         if not recorder.is_recording:
             return
         audio = recorder.stop()
+        # Decided here, on the hook thread, so it reflects the state as the
+        # hold ended rather than whenever the worker gets around to running.
+        # The worker re-checks before it acts on it.
+        answering = ui.is_confirm_pending()
+        if answering:
+            ui.post(overlay.confirm_listening, False)
+        else:
+            ui.post(overlay.show_processing)
         print("Transcribing...")
         # Off the keyboard-hook thread so a slow transcription/tool call
         # never delays the next key press being recognized.
         threading.Thread(
-            target=_handle_utterance, args=(transcriber, audio, cfg), daemon=True
+            target=_handle_utterance,
+            args=(transcriber, audio, cfg, ui, conversation, answering),
+            daemon=True,
         ).start()
 
     hotkeys = HotkeyManager(cfg, on_start=on_start, on_stop=on_stop)
     hotkeys.start()
 
     print(f"Ready. Hold [{cfg['hotkeys']['dictate']}] to talk, Ctrl+C to quit.")
+
+    # KeyboardInterrupt doesn't reach Python while Qt's event loop is blocked
+    # in its own native wait, so Ctrl+C would otherwise be ignored entirely.
+    # A repeating no-op timer hands control back to the interpreter ~5x/sec,
+    # which is enough for the signal to be delivered. Same trick the tkinter
+    # version needed; Qt just spells it QTimer instead of root.after.
+    interrupt_timer = QTimer()
+    interrupt_timer.timeout.connect(lambda: None)
+    interrupt_timer.start(200)
+
     try:
-        threading.Event().wait()  # block forever
+        app.exec()
     except KeyboardInterrupt:
         pass
     finally:
         hotkeys.stop()
         if recorder.is_recording:
             recorder.stop()
+        ui.shutdown()
+        overlay.destroy()
 
 
-def _handle_utterance(transcriber: Transcriber, audio, cfg: dict) -> None:
+def _answer_pending_confirm(text: str, ui: UiBridge) -> None:
+    """Route one utterance to the confirmation gate that is waiting for it.
+
+    Only ever reached when a gate was open as the hotkey was released, so this
+    utterance is an *answer*, not a new request - it never goes near llm.run().
+    """
+    if not ui.is_confirm_pending():
+        # Clicked (or timed out) while we were still transcribing. There's
+        # nothing left to answer, and "confirm" on its own is not a request
+        # worth sending to the model, so this utterance is simply dropped.
+        log.info("Spoken answer %r arrived after the gate closed — ignoring", text)
+        return
+
+    verdict = voice_confirm.classify(text)
+    if verdict is None:
+        # Left open on purpose: an unrecognised reply is not consent. The
+        # buttons are still right there, and another hold still works.
+        print(f"> {text or '(nothing transcribed)'} — not a clear yes/no, gate left open")
+        ui.post(ui.overlay.confirm_unclear)
+        return
+
+    print(f"> {text} — answering the confirmation: {'CONFIRM' if verdict else 'CANCEL'}")
+    ui.post(ui.overlay.answer_confirm, verdict)
+
+
+def _handle_utterance(
+    transcriber: Transcriber,
+    audio,
+    cfg: dict,
+    ui: UiBridge,
+    conversation: memory.ConversationMemory,
+    answering: bool = False,
+) -> None:
     try:
         text = transcriber.transcribe(audio)
+        if answering:
+            _answer_pending_confirm(text, ui)
+            return
         if not text:
             print("(nothing transcribed — too short, silence, or filtered)")
+            ui.post(ui.overlay.hide_overlay)
             return
         print(f"> {text}")
-        answer = llm.run(text, cfg)
+
+        def on_tool(name: str) -> None:
+            activity = _TOOL_ACTIVITY.get(name, "Working on it")
+            ui.post(ui.overlay.show_working, activity)
+
+        history = conversation.as_messages()
+        answer = llm.run(text, cfg, confirm=ui.confirm, on_tool=on_tool, history=history)
+        conversation.add_turn(text, answer)
         print(f"assistant: {answer}")
+        ui.post(ui.overlay.show_response, answer)
     except Exception:
         log.exception("Pipeline failed")
+        # Don't flash-and-hide over an open gate: hiding the card without
+        # answering strands the thread blocked in UiBridge.confirm() until its
+        # 180s timeout. Leaving the gate up keeps both answers reachable.
+        if not ui.is_confirm_pending():
+            ui.post(ui.overlay.flash_done, False)
 
 
 if __name__ == "__main__":

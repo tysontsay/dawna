@@ -16,3 +16,15 @@ keyboard>=0.13.5
 
 # Local LLM + tool-calling client (talks to Ollama's HTTP API at 127.0.0.1:11434)
 ollama>=0.3.0
+
+# (No Recycle Bin / send2trash dependency. delete_file briefly used one, but
+# it now moves files to a review folder instead of deleting them, which needs
+# nothing but shutil - and sidesteps Windows bypassing the Recycle Bin for
+# oversized files or drives where it's disabled. If you installed send2trash
+# for the earlier version, it is no longer used and can be uninstalled.)
+
+# Overlay UI. Qt rather than tkinter (which ships with Python) because the
+# overlay needs rounded corners, a drop shadow, and decent text rendering -
+# tkinter genuinely cannot do any of those, and the tkinter version looked
+# cheap next to the approved design. ~100MB installed; see docs/BUGS.md.
+PySide6>=6.6

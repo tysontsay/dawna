@@ -4,15 +4,18 @@ Where everything lives, and how one dictation flows through the code. This file 
 meant to stay in sync with the code — whenever a phase adds/removes/renames a
 module, this file gets updated in the same change.
 
-> Looking for what phase we're on? That's [local-voice-assistant-roadmap.md](../local-voice-assistant-roadmap.md)
-> and the phase checklist in [CLAUDE.md](../CLAUDE.md). This file is only the map of the code as it exists today.
+> Looking for what phase we're on? That's [local-voice-assistant-roadmap.md](local-voice-assistant-roadmap.md)
+> and the phase checklist in [CLAUDE.md](../CLAUDE.md). Looking for a specific bug's full story?
+> That's [BUGS.md](BUGS.md). This file is only the map of the code as it exists today.
 
 ## Directory layout
 
 ```
 local-voice-assistant/
-├── main.py                     # Entry point. Loads config, pins the GPU, wires
-│                                # hotkey → recorder → transcriber → LLM loop → print.
+├── main.py                     # Entry point. Acquires a named-mutex single-instance
+│                                # lock, loads config, pins the GPU, constructs the
+│                                # Tk root + overlay, wires hotkey → recorder →
+│                                # transcriber → LLM loop → overlay + console print.
 ├── requirements.txt            # Python deps (faster-whisper, sounddevice, keyboard,
 │                                # ollama, CUDA DLL wheels)
 ├── config/
@@ -23,34 +26,71 @@ local-voice-assistant/
 │                                # ever want to change a default without editing the
 │                                # committed file. Gitignored.
 ├── docs/
-│   └── CODEBASE.md             # This file.
+│   ├── CODEBASE.md             # This file.
+│   ├── BUGS.md                 # Full story behind every bug found and fixed.
+│   └── local-voice-assistant-roadmap.md  # Original phase-by-phase plan and estimates.
 ├── scripts/
-│   └── check_tool_calling.py   # Phase 0 smoke test: does the Ollama model reliably
-│                                # emit structured tool calls? (fake get_weather tool)
+│   ├── check_tool_calling.py   # Phase 0 smoke test: does the Ollama model reliably
+│   │                            # emit structured tool calls? (fake get_weather tool)
+│   ├── check_voice_confirm.py  # Spoken yes/no classification table. No GPU, no
+│   │                            # Ollama, no network - pure string work, so it's
+│   │                            # cheap to re-run after editing the word lists.
+│   ├── check_memory.py         # ConversationMemory eviction/ordering/idle-expiry
+│   │                            # checks. Same no-GPU/no-Ollama/no-network shape.
+│   ├── check_file_management.py # The file-management containment rules: what
+│   │                            # _resolve_managed_path allows and refuses,
+│   │                            # incl. '..' escapes. Runs in a temp dir.
+│   └── check_confirm_queue.py  # Queued confirmations ("2 of 5") and the
+│                                # multi-round tool loop, against a scripted
+│                                # fake Ollama client.
 ├── src/assistant/
 │   ├── config.py                # Loads default_config.json, overlays settings.json
 │   ├── gpu.py                   # CUDA_VISIBLE_DEVICES pinning + nvidia pip-wheel DLL paths
 │   ├── audio.py                 # Recorder: mic capture via sounddevice (start/stop)
 │   ├── hotkeys.py                # Global hold-to-talk hotkey (keyboard lib)
 │   ├── transcriber.py            # faster-whisper wrapper + hallucination filtering
+│   ├── voice_confirm.py          # classify(text) -> True/False/None: reads a spoken
+│   │                              # "confirm"/"cancel" as an answer to the confirm
+│   │                              # gate. Fixed word lists, no LLM. See "Answering
+│   │                              # the confirm gate by voice" below.
+│   ├── memory.py                 # ConversationMemory: a rolling window of recent
+│   │                              # (user, assistant) text turns, so follow-ups
+│   │                              # like "what about tomorrow" have context. See
+│   │                              # "Short-term conversation memory" below.
 │   ├── tools.py                  # The tools themselves: one function + its JSON
 │   │                              # schema side by side. get_current_time,
-│   │                              # search_files, open_app, web_search (the
-│   │                              # last shells out to a headless Claude CLI
-│   │                              # call - see "web_search" below)
-│   └── llm.py                    # The tool-calling loop: Ollama chat → execute any
-│                                  # requested tool → feed result back → final answer
-├── CLAUDE.md                    # Project context/instructions for Claude Code
-└── local-voice-assistant-roadmap.md  # High-level phase-by-phase roadmap
+│   │                              # search_files, open_file, rename_file,
+│   │                              # move_file, delete_file (see "File
+│   │                              # management" below), open_app, web_search,
+│   │                              # calendar_events, create_calendar_event,
+│   │                              # delete_calendar_event, gmail_search,
+│   │                              # notion_search (the last 6 shell out to a
+│   │                              # headless Claude CLI call via the shared
+│   │                              # _run_headless_claude() helper - see
+│   │                              # "web_search" and "Calendar / Gmail /
+│   │                              # Notion connector tools" below)
+│   ├── llm.py                    # The tool-calling loop: Ollama chat → execute any
+│   │                              # requested tool → feed result back → final answer
+│   └── ui/                       # The overlay - a floating card shown while
+│       ├── theme.py               # dictating/answering/confirming. Built on
+│       ├── bridge.py               # Qt (PySide6); modelled on echo-type's
+│       ├── overlay.py              # overlay but restyled, and extended with
+│       └── response_window.py      # response text + a confirm gate that
+│                                    # project never needed. See "Overlay UI
+│                                    # (Phase 4b)" below.
+└── CLAUDE.md                    # Project context/instructions for Claude Code (must
+                                   # stay at repo root - Claude Code auto-loads it from
+                                   # here every session; docs/ files need to be pointed to)
 ```
 
-Ported from an earlier project, `echo-type` (`C:\GitHub\echo-type`), which does
-the same STT job as part of a full dictation tool. Only the pieces this project
-needs so far were carried over — no tray icon, no UI overlay, no clipboard
-injection, no Ollama cleanup pass. Those either don't apply here or belong to a
-later phase.
+STT was ported from an earlier project, `echo-type` (`C:\GitHub\echo-type`), which
+does the same job as part of a full dictation tool. The overlay UI (`src/assistant/ui/`)
+was later ported from the same project's `src/echotype/ui/` - window mechanics and
+animation-loop shape carried over near-verbatim, restyled with this project's own
+palette. Not carried over: echo-type's tray icon, clipboard injection, Ollama
+cleanup pass, or History/Settings window - none of those apply here.
 
-## Data flow of one utterance (Phase 2/3 — STT + tool-calling, no TTS yet)
+## Data flow of one utterance (Phase 2-4b — STT + tool-calling + overlay)
 
 ```
  hold Right Ctrl                                    release Right Ctrl
@@ -61,9 +101,10 @@ later phase.
                      ▼                                      ▼
               Recorder.start()                    Recorder.stop() → numpy
               (audio.py, mic                       float32 audio @ 16kHz
-               starts filling                              │
-               a buffer)                    spawns a worker thread so the
-                                             keyboard listener stays free ──┐
+               starts filling         ui.post(overlay.show_processing)
+               a buffer)                                    │
+              ui.post(overlay.               spawns a worker thread so the
+                show_recording)              keyboard listener stays free ──┐
                                                                             ▼
                                                               transcriber.py
                                                               faster-whisper on
@@ -75,7 +116,7 @@ later phase.
                                                                             │
                                                                        raw text
                                                                             ▼
-                                                                  llm.run(text, cfg)
+                                                     llm.run(text, cfg, confirm=ui.confirm)
                                                                             │
                                     ┌───────────────────────────────────────┤
                           model asks for a tool                    no tool needed
@@ -86,7 +127,13 @@ later phase.
                       • search_files(query)   [read-only, scoped]           │
                       • open_app(name)        [allowlist only, no shell]    │
                       • web_search(query)     [shells out to headless       │
-                                                Claude CLI - see below]      │
+                        (+ 6 more connector     Claude CLI - see below]      │
+                         tools, same pattern)                                │
+                      • create_calendar_event/delete_calendar_event         │
+                        [call confirm(message) first - blocks THIS thread   │
+                         until UiBridge.confirm() gets an answer: a click,  │
+                         or a spoken "confirm"/"cancel" from a second       │
+                         hotkey hold - see below]                          │
                                     │                                       │
                           result appended as a                              │
                           {"role": "tool"} message                          │
@@ -97,10 +144,15 @@ later phase.
                                     │                                       │
                                     └───────────────┬───────────────────────┘
                                                     ▼
-                                        print(f"assistant: {answer}")
+                              print(f"assistant: {answer}")
+                              ui.post(overlay.show_response, answer)
 ```
 
-TTS (speaking the answer aloud) is Phase 4 — for now the final answer is printed.
+That's the whole path — the final answer is printed to the console *and* shown in
+the overlay pill, and that is where it stops. Speaking the answer aloud was on the
+roadmap and was **dropped** (2026-08-17); so was the wake word, which is why the
+only entry point in this diagram is a hotkey hold. See CLAUDE.md's "Explicitly not
+doing" before adding either.
 
 ## The two-call pattern, and why
 
@@ -115,13 +167,54 @@ That second call is what separates `"Sunday, August 16, 2026 at 01:02 AM"` from
 value and no natural-language answer. It also means a tool's return value should be
 plain readable text, since the model reads it as context.
 
+**The system prompt is load-bearing, not boilerplate.** `llm._SYSTEM_PROMPT`
+tells the model its tools are real and already executed, and that a tool result
+is accomplished fact. Without it, that second call is where things fall apart:
+`qwen2.5:7b-instruct` reverts to a generic chat-assistant persona and *denies
+its own tool results* — it opened Claude, then replied "Claude is not a tool or
+application that I can open. I am Qwen…", and did the same to Spotify 2 times
+in 3. Attaching `tool_name` to the tool message didn't help; a more assertive
+tool-result string didn't help; the system prompt took both cases to 3/3. See
+docs/BUGS.md for the full comparison. It also asks for short, conversational
+answers, since these get read aloud eventually (and shown in a small pill now).
+
 ## Threading model
 
 | Where | What runs there | Why |
 |---|---|---|
-| Main thread | blocks on `threading.Event().wait()` | keeps the process alive; Ctrl+C to quit |
-| `keyboard` listener thread | hotkey press/release callbacks | provided by the `keyboard` library; callbacks are kept tiny (just start/stop the recorder) |
-| Worker thread (one per utterance) | `transcriber.transcribe()` → `llm.run()` → tool execution | transcription and the LLM round-trips take real time — running them on the hotkey thread would make the *next* key press feel laggy |
+| Main thread | blocks on `app.exec()` (Qt) | Qt's event loop *must* run on one specific thread and own every widget - since Phase 4b this thread doubles as "keep the process alive" |
+| `keyboard` listener thread | hotkey press/release callbacks | provided by the `keyboard` library; callbacks are kept tiny (start/stop the recorder, `ui.post()` an overlay state change) |
+| Worker thread (one per utterance) | `transcriber.transcribe()` → `llm.run()` → tool execution | transcription and the LLM round-trips take real time — running them on the hotkey thread would make the *next* key press feel laggy. Also where `create_calendar_event`/`delete_calendar_event` block on `ui.confirm()` waiting for a click - see "Overlay UI" below |
+
+Nothing outside `src/assistant/ui/` may touch a widget directly except via
+`UiBridge.post()`/`UiBridge.confirm()` - touching one from the wrong thread is
+undefined behaviour in Qt (and corrupts tkinter outright, which is why
+echo-type has the same bridge).
+
+## Single-instance guard
+
+`main()` calls `_acquire_single_instance()` before doing anything else. It opens
+a named Windows mutex (`LocalVoiceAssistant_SingleInstance`) via
+`kernel32.CreateMutexW`; if `GetLastError() == ERROR_ALREADY_EXISTS` (183), a
+second instance was already running and this one logs a warning and exits
+immediately instead of starting up.
+
+This exists because the `keyboard` library's global hotkey hook is
+per-process, not per-hotkey — Windows lets multiple processes register the
+same key. Two copies of this app were once left running by accident during
+testing, so a single hold-to-talk triggered *both*, running two concurrent GPU
+transcriptions and two concurrent `web_search` calls competing for CPU and
+network. Ported from `echo-type`'s `_acquire_single_instance()`
+(`C:\GitHub\echo-type\src\echotype\app.py`); unlike echo-type (a tray app with
+no console), this one just prints and exits rather than popping a
+`MessageBoxW`, since there's always a console attached here.
+
+**Dev note:** if `main.py` is killed via Git Bash's `kill` (as opposed to
+`Stop-Process` in PowerShell, or Ctrl+C in the console it's actually running
+in), the OS-level process sometimes survives the signal on this Windows
+setup - the mutex then stays held, and the *next* launch correctly reports
+"already running" even though nothing looks alive. Check `Get-Process
+python` in PowerShell before assuming the guard itself is broken.
 
 ## GPU pinning — the one invariant to preserve
 
@@ -160,6 +253,139 @@ Read-only, and scoped to the folders in `config/default_config.json` →
 It matches **file names only, never file contents** — the schema description says
 so explicitly, because an earlier vaguer wording let the model tell the user it had
 searched "files containing the word budget", which was not what happened.
+
+## File management — `open_file` / `rename_file` / `move_file` / `delete_file`
+
+The first tools in this project that **modify the user's filesystem**, so the
+safety model matters more than the feature set. Three layers, in descending
+order of how much they can be trusted:
+
+1. **`_resolve_managed_path()` — the hard guarantee, in Python.** Every path
+   the model supplies is `resolve()`d and then checked with `is_relative_to()`
+   against `config` → `tools.manage_files.roots`. Nothing in this section
+   touches a path that didn't come through it.
+2. **The confirm gate** — a human sees the exact resolved path, size, and
+   last-modified date before any write. Reuses the Phase 4b overlay gate, so
+   it's clickable *or* spoken. The date is there because "delete my *old*
+   draft" is a recency claim, and a date is how a wrong pick gets caught at a
+   glance.
+3. **Nothing is ever deleted** — "delete" means "move to the review folder",
+   which the user empties by hand. So even a confirmed mistake is a move, and
+   the bytes are still there afterwards.
+
+Only layer 1 actually binds. The `open_app` bug (docs/BUGS.md) is the standing
+proof that schema wording merely *pressures* the model — so "the model asked
+for it" is never sufficient reason to touch a file, especially when the path
+was chosen from `search_files` output the model may have mis-copied, from a
+request that may have been mis-transcribed.
+
+**Order matters in the containment check:** `resolve()` first, `is_relative_to()`
+second. `resolve()` collapses `..`, symlinks, and Windows junctions into a real
+location, so `OneDrive\..\..\Windows\System32\...` is compared as what it
+points at rather than as the string it was written as. A string-prefix check
+would pass that happily. Covered by `scripts/check_file_management.py`.
+
+**`manage_files.roots` is deliberately a separate config list from
+`search_files.roots`**, even though they currently hold the same paths:
+widening what you can *search* should never silently widen what can be
+*deleted*.
+
+**`open_file` refuses executables** (`_UNSAFE_OPEN_SUFFIXES`: `.exe`, `.bat`,
+`.ps1`, `.lnk`, …). Opening a file hands it to whatever Windows registered for
+that extension, which for those means "run this code" — and Downloads is a
+managed root. `run_shell_command` was dropped in Phase 3 precisely to remove
+arbitrary code execution from this project; `open_file` on a freshly
+downloaded installer would quietly put it back. Refused outright rather than
+gated, because "open setup.exe?" is a confirmation that looks entirely
+reasonable and tells the user nothing about what they're agreeing to.
+
+**`delete_file` does not delete. There is no delete anywhere in this project.**
+It moves the file to the review folder (`config` → `tools.quarantine.folder`),
+and emptying that folder is a manual job the user does in Explorer.
+
+Tyson's call, replacing a Recycle Bin implementation that had shipped an hour
+earlier — *"instead of having a delete thing at all, we just have a separate
+folder... that I can look over and delete later."* It is the better shape, for
+a reason worth keeping in mind when adding any future write tool: **containment
+cannot catch the realistic failure here.** The dangerous mistake isn't reaching
+outside the roots (layer 1 handles that) — it's the model picking the *wrong
+file inside* them, from a misheard request or a mis-copied path. Both roots are
+full of the user's real files, so no static rule distinguishes right from
+wrong, and the confirm gate only helps if the path actually gets read.
+Quarantine makes that failure cost approximately nothing.
+
+It also removed two caveats the Recycle Bin version couldn't fix: Windows
+bypasses the bin entirely for oversized files or drives where it's disabled,
+and the bin is a poor surface for reviewing "what has this thing been
+touching?". And it dropped a dependency (`send2trash`) rather than adding one.
+
+Three details that make the folder trustworthy:
+
+- **Files keep their original location as a subpath** —
+  `Assistant Review\OneDrive\Documents\resume.pdf`. Same-named files from
+  different folders don't collide, and the folder *is* the record of where
+  everything came from, so restoring is dragging it back up the same path. A
+  flat folder would need a manifest, and a manifest is one more thing to fall
+  out of sync with reality.
+- **Quarantining the same path twice keeps both** (`doomed (2).txt`) — never
+  overwrite, since overwriting destroys exactly what the folder exists to
+  preserve.
+- **The destination is never model-supplied.** It comes from config and is
+  derived from the source. The model chooses only *what* to quarantine.
+
+**Quarantined files are excluded from `search_files`.** They're the ones
+already marked for disposal, so surfacing them next to the real copy would
+invite precisely the wrong-file mistake quarantine exists to make cheap. (The
+shipped config puts the folder outside the search roots anyway; the exclusion
+matters if you move it inside one, e.g. into OneDrive.)
+
+**The tool is still *named* `delete_file`.** Deliberate: the schema name is the
+strongest signal the model has when matching "delete this file" to a tool, and
+this project has two logged bugs about the model failing to call the right tool
+(`open_app` substituting, `drive_search` never firing). A truthful-but-obscure
+`quarantine_file` would trade a real reliability risk for a naming nicety. The
+schema *description* carries the honesty — it states plainly that nothing is
+deleted and tells the model to say so, which is what the user hears back.
+
+**Other refusals worth knowing:** `rename_file` rejects any new name
+containing a path separator (that would be a covert *move*, potentially out of
+the managed roots, under a confirmation that said "rename"); both rename and
+move refuse to overwrite an existing file; and a managed root itself can never
+be renamed or deleted.
+
+## Queued confirmations and multi-round tool calling
+
+Two changes in `llm.py` that file management forced, both useful beyond it.
+
+**`MAX_TOOL_ROUNDS` (5) — the loop is no longer single-round.** The original
+two-call pattern gave the model exactly one shot at tools and then a final
+call with none, which cannot express "delete my old drafts": that needs
+`search_files` first, then `delete_file` on what it found. `run()` now loops —
+model asks for tools, we run them, model sees results, repeat — returning as
+soon as it answers in prose. The cap exists because nothing stops a model
+asking for the same search forever; on hitting it, one final call with **no
+tools** forces a text answer, which is exactly what the old version did
+unconditionally, kept as the backstop.
+
+**`_positional_confirm()` — a queue of gates is legible.** When one utterance
+triggers several writes, each gate on its own looks identical to the last, and
+a queue is indistinguishable from a stuck UI. Gates are now prefixed
+`(2 of 5)`. A lone gate is left unwrapped, since `(1 of 1)` is noise.
+`tools.CONFIRM_REQUIRED` is the single source of truth for which tools gate,
+and `llm.py` counts against it.
+
+The count is **per round, not per utterance**: a later round's calls don't
+exist yet, so any total spanning them would be a guess, and a confirmation
+that misstates how many are coming is worse than one that doesn't mention it.
+
+**Declining one gate does not cancel the others** — each is asked
+independently. Predictable, but it does mean a model that queues five
+unwanted deletions costs five refusals. If that turns out to be annoying in
+real use, a "cancel the rest" action on the overlay is the fix.
+
+Both behaviours are covered by `scripts/check_confirm_queue.py`, which scripts
+a fake Ollama client so the tool calls are exactly the ones being tested — no
+GPU, model, or network needed.
 
 ## The open_app allowlist
 
@@ -269,29 +495,556 @@ that choice: in headless mode there's no human to approve a tool call, so
 whatever isn't named there simply cannot run, no matter what the query says.
 
 This same "headless Claude CLI, one `--allowedTools` value" pattern is what
-Phase 4's calendar/Gmail/Drive connector tools will reuse - `claude mcp list`
-confirmed those connectors are already authorized at the Claude *account*
-level, not per-app. Unlike `web_search`, those write to real external state, so
-they'll need the confirmation step this tool intentionally skips.
+Phase 4's calendar/Gmail connector tools reuse - see below.
+
+## _run_headless_claude — the shared helper behind 6 tools
+
+`web_search`, `calendar_events`, `create_calendar_event`,
+`delete_calendar_event`, `gmail_search`, and `notion_search` all shell out to
+the Claude Code CLI the same way, so the subprocess plumbing (resolve the CLI
+on PATH, build a
+list-form command so the spoken text is never shell-interpreted,
+`encoding="utf-8"`/`errors="replace"`, `cwd=tempfile.gettempdir()`,
+timeout/OSError handling) lives once in `tools._run_headless_claude(label,
+prompt, allowed_tools, timeout_seconds, cli)`. `label` (e.g. `"Web search"`,
+`"Calendar lookup"`) names the caller in any error string, since the model
+only ever sees this function's return value. Each tool builds its own prompt
+and passes its own `cfg["tools"][...]` block (`cli`, `allowed_tools`,
+`timeout_seconds`) - the same config shape `web_search` already used, just
+generalized. `_ONE_SHOT_INSTRUCTION` is appended to most of the newer tools'
+prompts (not `web_search`'s, which has its own `_FRESHNESS_INSTRUCTION`, and
+not `delete_calendar_event`'s - see below for why): headless mode means Claude
+can never ask a clarifying follow-up, so this pushes it to make its best
+interpretation of anything ambiguous and say what it assumed, instead of
+hedging.
+
+## Calendar / Gmail / Notion connector tools (Phase 4)
+
+`calendar_events`, `gmail_search`, and `notion_search` are read-only lookups,
+same shape as `web_search`: build a prompt from the spoken query, call
+`_run_headless_claude` with that tool's `allowed_tools`. No confirmation step -
+nothing they can do writes anywhere.
+
+**`_CALENDAR_LOOKUP_INSTRUCTION` - why the calendar tools tell Claude *how* to
+query, not just what.** `calendar_events` once reported a day with a real work
+shift on it as empty. The cause was not the connector, the CLI, or date
+parsing: the Calendar MCP's `list_events` description tells callers **"Time
+constraints should not be specified unless requested by the user"** and
+recommends **`pageSize: 10`**, so Claude read an unbounded 10-event first page.
+A run of daily events filled that page, the day being asked about landed on
+page 2, and nothing fetched page 2 - so Claude truthfully reported what it had
+seen. Correctness therefore depended on how crowded the days *before* the one
+asked about happened to be, which is why it worked for weeks and then broke
+silently.
+
+So `calendar_events` and `delete_calendar_event` both append an instruction to
+bound every lookup with explicit `startTime`/`endTime` for the period asked
+about, follow `nextPageToken` until that period is covered, and **only report a
+day as free after a query bounded to that specific day came back empty**.
+`delete_calendar_event` gets it because it searches the same paginated
+`list_events` to find its target - there truncation fails safe (it refuses
+rather than deleting the wrong event) but still produces "I couldn't find it"
+about an event that exists.
+
+Two things to carry forward: an MCP tool's own description is written for a
+general interactive session and can be **actively wrong** for a one-shot
+headless call about a specific day; and a tool reporting that *nothing* exists
+is the case where truncation and emptiness are indistinguishable, so it
+deserves the most suspicion. Full story in docs/BUGS.md.
+
+**`drive_search` was built, tested, and dropped.** Live end-to-end testing
+(feeding real prompts through `llm.run()`, the same function `main.py` calls -
+not just calling the Python function directly) found Ollama would not reliably
+call it: "what is the most recent file in my drive" and "...in my Google
+Drive" both failed to trigger the tool twice in a row, with the model instead
+answering "I don't have access" - even though the tool was registered and
+worked fine on its own. "search my drive for my resume" *did* trigger it
+correctly. Same class of non-determinism the Phase 2 notes already warned
+about (`open_app` substitution bug), and on top of that Tyson judged Drive
+search wasn't useful enough day-to-day to be worth tuning the schema wording
+to fix - the same call made about `search_files` in Phase 2. Removed from
+`tools.py`, `llm.py`'s dispatch table, and `config/default_config.json`.
+
+`create_calendar_event` is different: it's the first tool in this project with
+a real, irreversible side effect, so CLAUDE.md's safety rules require an
+explicit confirmation before it runs. `tools._confirm_yes_no(message)` prints
+the pending action and blocks on a typed `y`/`n` at the console (`input()`).
+That was the *only* confirmation surface when this was written; Phase 4b's
+overlay now supplies the real one (`UiBridge.confirm`, injected by `main.py`),
+and `_confirm_yes_no` survives as `tools.DEFAULT_CONFIRM` — the fallback used
+when `tools.py` is exercised without a GUI. The overlay gate now takes a
+spoken answer as well as a click — see "Answering the confirm gate by voice".
+Anything but an
+explicit `y`/`yes` - including a closed stdin (`EOFError`) - is treated as "no."
+`create_calendar_event` runs on the per-utterance worker thread (see
+"Threading model" above), not the main thread, so blocking on `input()` there
+is safe (stdin is only ever read from one place at a time) but does mean the
+console window needs to be focused for Tyson to type the answer.
+
+**Bug found live and fixed: duplicate events.** A real test - "work from 5 to 9
+on Wednesday and Thursday" - created **four** events instead of two. The log
+showed only one `Tool call: create_calendar_event(...)` and one confirmation
+prompt, so the duplication wasn't this project's dispatch loop calling the
+tool twice; it was the headless Claude session itself invoking the Calendar
+MCP's `create_event` twice per day within that single `-p` call. Fixed the
+same way `web_search`'s freshness problem was fixed: an explicit instruction
+appended to the prompt (`_NO_DUPLICATE_INSTRUCTION`) telling it to create each
+distinct event exactly once and never retry/re-create within one request -
+granting a capability doesn't constrain how many times Claude decides to use
+it, only telling it does. Combined with `_ONE_SHOT_INSTRUCTION` on the same
+line (never joined with `\n`/`\n\n` - see `web_search`'s Windows
+`--allowedTools` note above for why that specifically breaks). **Not yet
+re-verified live** - the fix hasn't been tested with a real write since it
+would create more events; verify with a real spoken test before trusting it,
+and clean up the 2 duplicate "Work" events already created on Aug 19/20 if
+that hasn't been done.
+
+`delete_calendar_event` is the same shape as `create_calendar_event` -
+confirmation-gated, request text echoed back, not the resolved event - but
+grants `search_events`/`list_events`/`list_calendars` in addition to
+`delete_event`, since Claude has to find the event before it can delete it.
+It deliberately does **not** get `_ONE_SHOT_INSTRUCTION` - that instruction
+pushes toward guessing on ambiguity, which is the wrong bias for a delete.
+Instead it gets `_DELETE_SAFETY_INSTRUCTION`: refuse and report the ambiguity
+rather than deleting anything if a description could match more than one
+event, and respect recurring-series boundaries (delete the one occurrence
+described, not the whole series, unless asked to). Deleting the wrong event is
+much harder to undo than creating an unwanted one, so this tool is biased
+toward doing nothing when unsure rather than making a best guess.
+**Untested live** - only exercised through the confirmation-decline path so
+far; verify against a disposable test event, not something real, before
+trusting it.
+
+**Why this isn't a spoken "yes"/"no" instead:** that was considered and
+deliberately deferred, not overlooked. Answering the confirmation by voice
+means holding the hotkey again, transcribing the reply, and connecting it back
+to *this specific pending action* - which requires the assistant to hold
+conversational state across two separate utterances. That's Phase 7's
+"short-term conversation memory" item, not a small tweak to this tool. Revisit
+this once that phase lands.
+
+**Known limitation, not hidden:** the confirmation echoes back the *request
+text* Tyson spoke ("Create this event: 'meeting with Bob tomorrow at 3pm'"),
+not the *resolved* event (actual date, time, attendees) that Claude will work
+out via the Calendar MCP tool - we don't have those fields locally until after
+the write already happened. A "dry run" preview-then-commit flow (ask Claude to
+resolve and describe the event first, confirm that, then make a second call
+that actually creates it) would be more correct but doubles latency to
+~60-120s and adds real complexity. Revisit if a wrong-guess event actually
+gets created in practice; not built now.
+
+**On the `allowed_tools` MCP names in config:** written while the Calendar/
+Gmail/Drive connectors were mid-outage (`claude mcp list` briefly showed all
+three, plus Notion, as `Needs authentication` - later confirmed to be a
+transient account-wide issue, unrelated to this project). The chosen names
+(`mcp__claude_ai_Google_Calendar__list_events` and similar) were a best guess
+based on this same naming pattern seen elsewhere, **then verified live** once
+the outage cleared: `calendar_events` and `gmail_search` were each tested -
+both by calling the Python function directly and by feeding real prompts
+through the full `llm.run()` tool-calling loop - and worked correctly on the
+first try. `create_calendar_event`'s tool name (`create_event`) is also
+confirmed working - it did create real events - but the duplicate-event fix
+on top of it (`_NO_DUPLICATE_INSTRUCTION`) has not been re-verified live; see
+the bug note above. `delete_calendar_event`'s `allowed_tools`
+(`search_events`, `list_events`, `list_calendars`, `delete_event`) is
+**entirely unverified** - written by the same naming pattern but never tested
+against a real call. Verify it deliberately, against a disposable test event,
+before trusting it on anything real.
+
+**`notion_search`** (added after Phase 4's other connector tools, once the
+Notion connector's own outage - see the note above - had cleared) is the same
+read-only shape as `calendar_events`/`gmail_search`: search, fetch, list
+recent pages, and query databases, nothing else. One thing that's genuinely
+different from the Google connector tools: the Notion MCP's tool names use
+**hyphens inside the tool name** - `mcp__claude_ai_Notion__notion-search`, not
+an all-underscore name like `mcp__claude_ai_Google_Calendar__list_events`.
+That naming was read directly off the currently-loaded MCP tool list rather
+than guessed by analogy, so unlike the Google connector names above it isn't
+a "best guess, unverified" situation.
+
+**Verified live** the same two-way way as `calendar_events`/`gmail_search`:
+called directly and through the real `llm.run()` loop. Direct call and 2 of 3
+`llm.run()` prompts answered correctly (including a genuinely detailed "what
+did I edit in Notion recently" summary); 2 of 4 total calls came back with
+Claude itself reporting an internal Notion search timeout rather than an
+answer - not a bug in this project's code (the subprocess always exited 0
+well inside `timeout_seconds`), but a real, observed flakiness in the Notion
+MCP's search under this project's default config. See docs/BUGS.md for the
+full writeup and possible mitigations (longer timeout, one-shot retry
+instruction) if it keeps happening.
+
+## Overlay UI (Phase 4b) — `src/assistant/ui/`
+
+Before this, every answer went to a console window, and
+`create_calendar_event`/`delete_calendar_event`'s confirmation was a blocking
+`input()` there too - meaning writing to a real calendar required finding
+and focusing a terminal. This replaces that with a floating overlay pill,
+ported from `echo-type`'s mic overlay (`C:\GitHub\echo-type\src\echotype\ui\`)
+and extended with two things that project never needed: answer text shown
+in place, and a clickable confirm gate.
+
+**States:** `recording` → `processing` → `working` → `response` or `confirm`
+(→ `confirm_listening` while you speak your answer) → (`done` / `error`).
+Deliberately **no `idle` state** - the window doesn't
+exist on screen until the hotkey goes down, at which point it appears already
+in `recording`, bars already reacting. This was Tyson's call after reviewing
+an earlier mockup: a blank pop-in was worse than not having an idle state
+drawn at all.
+
+**`processing` vs `working` are deliberately separate states**, at Tyson's
+request after using it. `processing` is the short transcribe-and-decide blip
+(~1-2s) and stays compact. `working` means a tool is actually executing -
+which for the connector tools means 30-60s in a headless Claude call - so it
+expands the card and *names the activity* ("Creating the event…"). Both use
+the pewter lamp, since both mean "busy"; the layout and the text do the
+distinguishing, which is more useful than a colour difference because it
+tells you *what* is taking the time rather than just that something is.
+`llm.run()` takes an `on_tool` callback for this; `main.py` maps tool names
+to the phrasing via `_TOOL_ACTIVITY` (presentation text belongs at the wiring
+layer, not in `tools.py`). The overlay remembers the activity so the confirm
+gate can hand back to the right `working` panel after you answer it, rather
+than dropping to a bare shimmer.
+
+**Built on Qt (PySide6), not tkinter.** The first version was tkinter, since
+that ships with Python and echo-type's overlay uses it. It worked, but two
+rounds of visual fixes still left it looking cheap next to the approved
+design, because the gap was a framework ceiling rather than a tuning problem:
+tkinter has no drop shadows, no true rounded window corners, no
+letter-spacing, no hover transitions, and noticeably cruder text rendering.
+Everything the design leaned on visually was in the set tkinter can't do.
+PySide6 costs ~100MB installed; see docs/BUGS.md for the full story.
+
+**`theme.py`** - the palette (warm-carbon chassis, bone text, four "lamp"
+colors - vermilion/pewter/sodium/jade for recording/processing/confirm/done),
+the card geometry constants, and `STYLESHEET`, a Qt stylesheet holding
+everything visual that isn't hand-painted. The palette is deliberately NOT
+echo-type's blue-black/indigo, so the two overlays are never confused if both
+are on screen at once.
+
+**`overlay.py`** - the `Overlay` class, a frameless `QWidget`. Never taking
+focus is the hard requirement, and Qt covers most of it declaratively:
+`Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool |
+Qt.WindowDoesNotAcceptFocus`, plus `WA_ShowWithoutActivating` and
+`WA_TranslucentBackground` (the latter is what makes the rounded corners
+genuinely round rather than approximated). `_apply_no_activate()` also sets
+`WS_EX_NOACTIVATE` via ctypes - redundant with Qt's flag, kept as the same
+belt-and-braces guarantee echo-type relies on.
+
+Structure: a translucent top-level window with a generous margin (so the drop
+shadow has room to render), containing a single `#card` `QFrame` that carries
+the background, border, and `border-radius`, with a `QGraphicsDropShadowEffect`
+applied. Inside the card: a fixed-height `_Row` widget, then a `body` widget
+that's hidden unless there's something to say.
+
+`_Row` is the **only** hand-painted part - the mic glyph, the reactive ring,
+the waveform, the processing shimmer, and the done/error marks, all drawn in
+`paintEvent` with an antialiased `QPainter`. Everything else (label, wrapped
+answer text, buttons) is a real styled widget, which is what fixed the "grey
+1990s dialog" look the tkinter version had. The animation `QTimer` only calls
+`self.row.update()`; the styled widgets repaint themselves when their content
+changes.
+
+The card resizes itself as content changes via
+`setSizeConstraint(QLayout.SetFixedSize)` on the outer layout - no manual
+height arithmetic like the tkinter version needed. **That constraint is
+load-bearing, not tidiness:** without it Qt keeps the window at its tallest
+size, and since the background is translucent the vacated area never gets
+repainted, leaving the previous panel's pixels on screen under the new
+content (this produced a visible double-mic artifact - see docs/BUGS.md).
+`_place()` calls `layout().activate()` before reading `height()`, then
+re-centres bottom-anchored so the card grows upward rather than down through
+the taskbar.
+
+Sizes live in `theme.py` (`WIDTH`/`ROW_H`/`RADIUS`/`MARGIN`) - deliberately
+compact, since this floats over whatever you're actually doing. `MARGIN` is
+empty space the drop shadow renders into, so it isn't wasted padding.
+
+**The confirm round-trip - the one genuinely new mechanism here.**
+echo-type's overlay calls are all fire-and-forget; nothing there ever needed
+the *calling* thread to wait for a result. A tool with a real side effect
+does. The sequence:
+
+1. `tools.create_calendar_event()` (running on the per-utterance worker
+   thread) calls `confirm(message)` - which main.py wired to
+   `UiBridge.confirm()`.
+2. `UiBridge.confirm()` creates a `threading.Event()`, posts a request onto
+   the GUI thread via `post()`, then calls
+   `event.wait(CONFIRM_TIMEOUT_SECONDS)` - **blocking the worker thread**,
+   not the GUI thread.
+3. On the GUI thread, `Overlay.show_confirm()` shows the Confirm/Cancel
+   buttons. A click emits Qt's `clicked` signal on the GUI thread, which
+   calls `on_answer(True/False)`, setting a shared result dict and calling
+   `event.set()`.
+4. The worker thread's `event.wait()` unblocks, `UiBridge.confirm()` returns
+   the answer, and `create_calendar_event()` proceeds exactly as it did with
+   the console version - the safety rule (no yes, no call) hasn't changed,
+   only where the yes gets given.
+
+`Overlay._answer()` also switches straight to `show_processing()` after
+answering, because the worker thread then spends 30-60s in a headless Claude
+call. Without that the confirm panel sat there looking frozen and you
+couldn't tell your click had registered (see docs/BUGS.md).
+
+An unanswered confirmation times out after `CONFIRM_TIMEOUT_SECONDS` (180s)
+and defaults to `False` - same fail-safe philosophy as the console version's
+`EOFError` handling: a tool with real side effects should never fire just
+because nobody was there to answer.
+
+**Verified** with a real `app.exec()` on the main thread and a real
+background thread blocking on `ui.confirm()`: Confirm → `True`, Cancel →
+`False`, the loading state appearing immediately after answering and
+persisting for the tool call, and (with the timeout shortened for the test)
+an unanswered confirm → `False`. **Not yet verified:** that the window never
+steals focus from whatever app was focused before the hotkey - needs Tyson
+to test live.
+
+**`bridge.py`** - `UiBridge`, a `QObject` whose `post()` emits a signal
+connected with `Qt.QueuedConnection`. Emitting a signal is thread-safe from
+any thread, and a queued connection runs the slot on the GUI thread - the Qt
+equivalent of the tkinter version's `root.after(0, ...)`. Plus the
+`confirm()` method above.
+
+**Gotcha:** `QTimer.singleShot()` from a worker thread silently never fires -
+that thread has no event loop. Anything cross-thread must go through
+`UiBridge.post()`. (This bit the test harness, not the app.)
+
+**`response_window.py`** - a **separate subprocess** for reading a long
+answer in full, not another window of the main app. Same reasoning as
+echo-type's `popup.py` fallback: the GUI event loop lives on one thread, and
+a separate process keeps this window's lifecycle fully independent of the
+overlay's. Unlike the overlay it's an ordinary focusable window - you're
+there to read, scroll, and select text. `Overlay._open_window()` spawns it
+via `subprocess.Popen([sys.executable, "response_window.py"], stdin=PIPE, ...)`
+and pipes the full text over stdin (not argv, to avoid Windows command-line
+length/escaping limits on a multi-paragraph answer). Verified: the
+subprocess starts and stays running.
+
+**Truncation heuristic:** `TRUNCATE_CHARS = 240` in `overlay.py`. Real
+text-wrap measurement needs a rendered widget; a character count is a
+good-enough proxy for "does this need its own window." Tune it if it
+under/over-triggers in practice. Clicking **Open in window** spawns the
+separate window *and* hides the pill - leaving both up would just be two
+copies of the same text competing for attention.
+
+**Response auto-hide:** short answers (untruncated) auto-hide after
+`RESPONSE_HIDE_MS` (8s); long/truncated answers don't auto-hide at all,
+since a multi-paragraph answer vanishing mid-read would be hostile. Hovering
+the card cancels any pending auto-hide (`enterEvent`/`leaveEvent`), and
+leaving re-arms it if one was scheduled. `confirm` and `done`/`error` have
+their own separate timing (`confirm` never auto-hides; `done`/`error`
+auto-hide after `DONE_HIDE_MS`, 1.2s).
+
+**`Recorder.level`** (`src/assistant/audio.py`) is new too - echo-type's
+overlay reacts to a live mic level the old `Recorder` had no equivalent of.
+Computed in `_on_audio()` (written on the sounddevice callback thread, read
+by the overlay's animation loop polling once per frame - a plain float
+attribute, not lock-protected, since an animation doesn't need the same
+consistency guarantee the actual audio buffer does) from the RMS of the
+most recent audio block, converted to dBFS and rescaled between
+`SILENCE_DBFS` (-55, room tone) and `LOUD_DBFS` (-14, a normal speaking
+voice) before clamping to 0..1. **Log, not linear** - RMS is a linear
+amplitude but loudness reads as roughly logarithmic, so a linear 0..1 scale
+spent most of its range on inaudibly quiet signal and left ordinary speech
+barely lifting the bars. Tune the two dBFS constants if the waveform sits
+pegged or barely moves on a given mic. The waveform bars in `_Row._wave()`
+read this value and are sized to nearly the full row height so the reaction
+is visible at a glance - the processing shimmer stays smaller on purpose,
+since that state means "wait," not "I can hear you."
+
+**Dismiss (X) button** - `_Close` in `overlay.py`, top-right corner of the
+card in every state. Added because the response auto-hide (`RESPONSE_HIDE_MS`,
+8s) and the `done`/`error` auto-hide (`DONE_HIDE_MS`, 1.2s) weren't always
+fast enough for Tyson's taste, and a truncated/long answer and the `confirm`
+gate don't auto-hide at all. Hand-painted like the mic, for the same
+reason - a text "×" glyph never lines up as cleanly as a drawn one at 18px.
+Positioned by direct `move()` on the card rather than added to any layout,
+because a layout-managed widget would be re-laid-out (and could drift
+vertically) every time `SetFixedSize` resizes the window between states;
+pinning it by absolute coordinate keeps it anchored to the corner
+regardless. `_Row`'s waveform/shimmer drawing is clipped short of it
+(`CLOSE_KEEPOUT`) so bars never render underneath.
+
+Clicking it calls `Overlay._dismiss()`, which is `hide_overlay()` plus one
+special case: if the state is either of `CONFIRM_STATES`, a worker thread is
+blocked inside `UiBridge.confirm()`'s `event.wait()`, and hiding the window
+without answering would strand that thread until the 180s timeout.
+`_dismiss()` answers `False` first (same fail-safe default the timeout itself
+uses) and *then* hides - `_answer()` normally re-shows the card in a
+`working`/`processing` state, so the ordering matters.
+
+**Deliberately out of scope for this pass:** keyboard-driven Y/N for the
+confirm gate (mouse-click-only was Tyson's explicit choice - see the git
+history/conversation for the reasoning: mouse clicks reach a `NOACTIVATE`
+window, keystrokes don't, and adding a temporary key hook is a real second
+mechanism, not a small addition) and cursor-relative positioning (ships
+bottom-center like echo-type). Answering the gate by *voice* was listed here
+too and has since been **built** - see the next section. Speaking answers
+*aloud* (TTS) isn't out of scope for a pass, it's out of scope permanently -
+see CLAUDE.md's "Explicitly not doing".
+
+## Answering the confirm gate by voice
+
+`create_calendar_event`/`delete_calendar_event` can be confirmed two ways, and
+**both are live** - voice was added *alongside* clicking, not instead of it.
+Tyson was explicit about that: "I don't want to lose the click ability, I just
+also want to be able to talk as well." Every button, the X, and the timeout
+behave exactly as they did before.
+
+**The gesture:** with the gate on screen, hold the same dictate key (Right
+Ctrl) and say "confirm", "go ahead", "cancel", "never mind", etc. There is
+deliberately **no auto-listening** - the mic does not open by itself when the
+gate appears. That was a direct choice when the wake word was dropped: the
+mic is only ever open while the key is held, and a gate appearing on screen
+isn't allowed to be an exception.
+
+**Why this needed almost no new state.** The Phase 4 notes deferred this on
+the grounds that it needs the assistant to remember a pending action across
+two utterances (Phase 5's conversation memory). That turned out to be wrong
+about *this* feature: the pending action is already held, not as conversation
+state but as **a blocked thread**. `UiBridge.confirm()` is parked on a
+`threading.Event` with a live `on_answer` callback sitting in the overlay, so
+"what am I confirming" never has to be recalled - it was never forgotten. The
+only thing missing was a way to route an utterance to that callback.
+
+**How the routing works** (`main.py`):
+
+1. `UiBridge._pending_confirm` is True from the moment `confirm()` is called
+   until it's answered. It lives on the bridge rather than being read off
+   `Overlay.state` because `main.py` checks it from the **keyboard-hook
+   thread**, and `Overlay` is GUI-thread-only (a bare bool read on the bridge
+   is safe; touching the widget wouldn't be). Exposed as
+   `ui.is_confirm_pending()`.
+2. `on_start()` (hotkey down) checks it. If a gate is open it calls
+   `overlay.confirm_listening(True)` instead of `show_recording()` - the card
+   keeps showing the message and both buttons, and only the painted mic row
+   goes live. `show_recording()` would have called `_compact()`, tearing down
+   the body and forgetting `_activity`, so you'd lose sight of what you were
+   agreeing to *and* the "Creating the event…" text the gate hands back to.
+3. `on_stop()` (hotkey up) captures `answering = ui.is_confirm_pending()` on
+   the hook thread - so the decision reflects the hold that just ended - and
+   passes it to the worker thread.
+4. The worker transcribes as normal, then `_answer_pending_confirm()`
+   re-checks the flag (it may have been clicked or timed out mid-transcription,
+   in which case the utterance is logged and dropped - "confirm" on its own is
+   not a request worth sending to the model), classifies the text, and posts
+   either `overlay.answer_confirm(bool)` or `overlay.confirm_unclear()`.
+   `llm.run()` is never reached on this path.
+
+`answer_confirm()` goes through the same `Overlay._answer()` the buttons use,
+so it inherits the double-answer guard and the hand-back to the `working`
+panel for free.
+
+**The classifier** (`src/assistant/voice_confirm.py`) is fixed word lists, not
+an LLM call. Deliberate: this gates writes to a real calendar, so adding a
+1-2s Ollama round trip *and* a second source of non-determinism to the one
+decision that must not be guessed at is a bad trade - Phase 2's standing
+lesson is that model behaviour is non-deterministic. Details that matter:
+
+- Matching is on **whole tokens**, never substrings. A substring check finds
+  "no" inside "Notion" and "yes" inside "yesterday", which on this gate is not
+  a theoretical worry - `notion_search` is a real tool.
+- `classify()` returns `True` / `False` / **`None`**, and `None` means "say it
+  again". An unrecognised reply must never read as consent.
+- **Both cues present → `None`.** This handles negation ("don't confirm that",
+  "no, cancel it") without parsing grammar: both a yes cue and a no cue match,
+  so neither wins.
+- Utterances longer than `_MAX_ANSWER_WORDS` (8) → `None`, on the grounds that
+  "yes and also open Chrome and search the web" is a new request the user
+  didn't realise would be read as an answer.
+- Uncertainty ("I don't know") resolves to **cancel**, not `None` - the
+  fail-safe direction, matching `CONFIRM_TIMEOUT_SECONDS` defaulting to no and
+  `tools._confirm_yes_no` treating closed stdin as no.
+
+`scripts/check_voice_confirm.py` is the table of cases above as a runnable
+check. No GPU, Ollama, or network needed, so run it after any edit to the word
+lists.
+
+**One STT caveat:** a one-word "confirm" is a ~0.5s clip. It clears
+`min_audio_seconds` (0.3) comfortably, but `Transcriber`'s hallucination filter
+(`no_speech_prob` high AND `avg_logprob` low) can in principle drop a very
+short utterance. If that happens the transcript is empty, which classifies as
+`None`, so the gate stays open with the hint shown and the buttons still
+there - the failure mode is "ask again", never a wrong answer.
+
+**Verified** (`app.exec()` running, worker threads really blocking): spoken
+"Confirm." → `True`, "Never mind." → `False`, an unclear reply leaving the gate
+open with the hint rendered and the worker still blocked, a **mouse click while
+`state == "confirm_listening"`** still answering correctly, and the X while
+listening answering `False` without stranding the worker. **Not yet verified
+live with real speech** - that needs Tyson holding the key and talking.
+
+## Short-term conversation memory
+
+`src/assistant/memory.py`'s `ConversationMemory` gives the assistant a rolling
+window of the last few exchanges, so a follow-up utterance like "what about
+tomorrow" (after asking about the calendar) or "open that again" has
+something to resolve against. One instance lives for the whole run of the
+app, constructed in `main.py::main()` alongside `recorder`/`transcriber` and
+threaded into `_handle_utterance()`.
+
+**What's stored, and why not more:** only the plain `(user_text,
+assistant_text)` pair per turn - never the tool-call/tool-result messages
+`llm.py`'s loop produces internally. Those can be paragraphs long
+(`web_search`, calendar summaries) and are often stale a turn later; storing
+only the short final answer means a follow-up that actually needs fresh data
+still makes the model call the tool again instead of reasoning over an old
+result.
+
+**Two independent limits**, both in `config/default_config.json`'s `memory`
+block:
+- `max_turns` (12) - a hard cap on how many turns are replayed, evicted
+  oldest-first in `add_turn()`.
+- `idle_timeout_seconds` (600 = 10 minutes) - `as_messages()` checks how long
+  it's been since the last turn and clears the whole buffer if it's been too
+  long, so a request after a break doesn't get quietly resolved against a
+  much earlier, unrelated conversation.
+
+Expiry is checked lazily on read (`as_messages()`), not with a background
+timer - the buffer is only ever read right before a new `llm.run()` call, so
+there's no benefit to a timer thread that a lazy check doesn't already give.
+
+**Wiring:** `llm.run()` takes an optional `history` parameter (a list of
+message dicts from `as_messages()`), inserted between the system prompt and
+the new user message. `_handle_utterance()` in `main.py` passes
+`conversation.as_messages()` in and calls `conversation.add_turn(text,
+answer)` after a successful, non-tool-error answer.
+
+**Does not touch the confirm gate.** `_answer_pending_confirm()` (the
+voice-confirm path above) never calls `llm.run()` and never touches
+`conversation` - a spoken "confirm"/"cancel" is not a memory turn.
+
+`scripts/check_memory.py` covers eviction, message ordering, and idle expiry
+(via a monkeypatched clock, not a real sleep) with no GPU/Ollama/network
+needed - re-run it after any edit to `memory.py`.
 
 ## Adding a new tool
 
-Three edits, all small — this is the pattern to copy for Phase 3's tools:
+Three edits, all small — this is the pattern to copy:
 
 1. In `tools.py`, write the function **and** its schema right next to each other.
    Give it type hints, and make the schema's `description` genuinely describe what
    it does — that text is the *only* thing the model sees when deciding whether to
    call it. Return plain readable text, since the model reads the result back.
-2. Add the schema to `TOOL_SCHEMAS` at the bottom of `tools.py`.
+   If it delegates to the Claude CLI, reuse `_run_headless_claude()` rather than
+   writing a new subprocess block.
+2. Add the schema to `build_tool_schemas()` at the bottom of `tools.py`.
 3. Add a line to `_build_dispatch_table()` in `llm.py` mapping the tool's name to
    a callable. If it needs config (paths, allowlists), bind `cfg` there via the
    lambda, the way `open_app` and `search_files` do.
 
-Anything with real side effects (Phase 4's calendar/Gmail/Drive connector writes)
-additionally needs a confirmation step before it executes — see CLAUDE.md's
-non-negotiable safety rules. Nothing built so far needs it yet: `open_app` only
-launches allowlisted apps, `search_files` is read-only, and `web_search` was a
-deliberate exception (see above).
+Anything with real side effects additionally needs a confirmation step before it
+executes — see CLAUDE.md's non-negotiable safety rules, and `create_calendar_event`/
+`delete_calendar_event` (above) for the pattern: `tools._confirm_yes_no(message)`.
+`open_app` only launches allowlisted apps, `search_files`/`calendar_events`/
+`gmail_search`/`notion_search` are read-only, and `web_search` was a
+deliberate exception (see above) — those are the only tools so far that skip
+it.
+
+Before trusting a new tool, test it through `llm.run()` (the real Ollama
+tool-calling loop), not just by calling the Python function directly — that's
+what caught `drive_search` never getting called for some perfectly reasonable
+phrasings (see above). Calling the function directly only proves the function
+works, not that Ollama will ever choose to call it.
 
 ## Where to change what
 
@@ -303,7 +1056,18 @@ deliberate exception (see above).
 | Change where file search looks | `config/default_config.json` → `tools.search_files.roots` (a list; add or remove folders) |
 | Change the LLM or point at a different Ollama | `config/default_config.json` → `llm.model` / `llm.ollama_url` |
 | Change the web search CLI/timeout | `config/default_config.json` → `tools.web_search` |
+| Change a connector tool's allowed MCP tools/timeout | `config/default_config.json` → `tools.calendar_events` / `create_calendar_event` / `delete_calendar_event` / `gmail_search` / `notion_search` |
 | Add a brand-new tool | See "Adding a new tool" above — `tools.py` + `llm.py` |
 | Tune hallucination filtering | `src/assistant/transcriber.py` → `_KNOWN_HALLUCINATIONS` + the threshold values in config |
 | Change what happens after transcription | `main.py` → `_handle_utterance()` |
 | Change the mic/recording behavior | `src/assistant/audio.py` |
+| Change the overlay's colors/fonts | `src/assistant/ui/theme.py` (palette + `STYLESHEET`) |
+| Change the overlay's size | `src/assistant/ui/theme.py` → `WIDTH`/`ROW_H`/`RADIUS`/`MARGIN`; the hand-painted mic/waveform sizes are in `overlay.py`'s `_Row` |
+| Change what the overlay says while a tool runs | `main.py` → `_TOOL_ACTIVITY` |
+| Change overlay timing (auto-hide, confirm timeout, truncation length) | `src/assistant/ui/overlay.py` (`RESPONSE_HIDE_MS`/`DONE_HIDE_MS`/`TRUNCATE_CHARS`) or `src/assistant/ui/bridge.py` (`CONFIRM_TIMEOUT_SECONDS`) |
+| Change the overlay's position on screen | `src/assistant/ui/overlay.py` → `Overlay._place()` |
+| Add a confirm-gated (write) tool | `tools.py`: add a `confirm=DEFAULT_CONFIRM` parameter, call `confirm(message)` before the side effect - see `create_calendar_event`/`delete_calendar_event` |
+| Add/change the words that answer the confirm gate by voice | `src/assistant/voice_confirm.py` → `_YES_WORDS`/`_NO_WORDS`/`_YES_PHRASES`/`_NO_PHRASES`, then re-run `scripts/check_voice_confirm.py` |
+| Change how a spoken utterance is routed (gate vs. new request) | `main.py` → `on_start()`/`on_stop()` (`ui.is_confirm_pending()`) and `_answer_pending_confirm()` |
+| Change the "didn't catch that" wording | `src/assistant/ui/overlay.py` → `UNCLEAR_HINT` |
+| Change how many turns of conversation memory are kept, or how long idle before it resets | `config/default_config.json` → `memory.max_turns` / `memory.idle_timeout_seconds` (no code change needed) |

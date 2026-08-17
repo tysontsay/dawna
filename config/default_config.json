@@ -26,6 +26,11 @@
     "ollama_url": "http://127.0.0.1:11434",
     "_comment": "qwen2.5:7b-instruct reports tool-calling support ('capabilities': ['completion', 'tools'] via /api/tags). Confirmed pulled and reachable as of the Phase 0 check."
   },
+  "memory": {
+    "max_turns": 12,
+    "idle_timeout_seconds": 600,
+    "_comment": "Short-term only - resets on restart. max_turns caps how many past (user, assistant) exchanges are replayed as context; idle_timeout_seconds (600 = 10 minutes) clears the buffer after that long with no hotkey use, so an unrelated request later doesn't resolve a follow-up ('that', 'again') against stale context."
+  },
   "tools": {
     "open_app": {
       "calculator": "C:\\Windows\\System32\\calc.exe",
@@ -37,8 +42,9 @@
       "claude": ["explorer.exe", "shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude"],
       "spotify": ["explorer.exe", "shell:AppsFolder\\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"],
       "notion": ["explorer.exe", "shell:AppsFolder\\com.notion.app.desktop.notion_87smfmv0eebam!com.notion.app.desktop.notion"],
+      "discord": ["C:\\Users\\tyson\\AppData\\Local\\Discord\\Update.exe", "--processStart", "Discord.exe"],
       "echotype": ["C:\\GitHub\\echo-type\\.venv\\Scripts\\pythonw.exe", "C:\\GitHub\\echo-type\\main.py"],
-      "_comment": "Fixed allowlist: open_app() can ONLY launch something listed here. A value is either a single path (string) or a full command with arguments (list). Microsoft Store apps (Claude, Spotify) have no launchable .exe path - their WindowsApps folder is permission-locked and version-stamped - so they launch by app ID via explorer.exe (get IDs from 'Get-StartApps' in PowerShell). EchoType is a Python app, so it needs its venv interpreter plus the script. To add an app, add a line here; no code changes needed."
+      "_comment": "Fixed allowlist: open_app() can ONLY launch something listed here. A value is either a single path (string) or a full command with arguments (list). Microsoft Store apps (Claude, Spotify) have no launchable .exe path - their WindowsApps folder is permission-locked and version-stamped - so they launch by app ID via explorer.exe (get IDs from 'Get-StartApps' in PowerShell). Discord is Squirrel-based like an MSIX app but not one - its real Discord.exe lives in a version-stamped app-x.x.x folder that changes on every auto-update, so it launches the same way the Start Menu shortcut does: via the stable Update.exe with --processStart, which resolves the current version itself. EchoType is a Python app, so it needs its venv interpreter plus the script. To add an app, add a line here; no code changes needed."
     },
     "web_search": {
       "cli": "claude",
@@ -52,6 +58,47 @@
         "C:\\Users\\tyson\\Downloads"
       ],
       "_comment": "search_files() only looks inside these folders (recursively). OneDrive is where the real Desktop and Documents live on this machine - the local C:\\Users\\tyson\\Documents is an empty stub because OneDrive redirected it. Scoping to these keeps searches fast and avoids surfacing AppData/cache noise."
+    },
+    "quarantine": {
+      "folder": "C:\\Users\\tyson\\Assistant Review",
+      "_comment": "Where delete_file() puts files instead of deleting them. THIS ASSISTANT CANNOT DELETE ANYTHING - 'delete' means 'move here', and emptying this folder is a manual job you do yourself in Explorer. Files keep their original location as a subpath (e.g. 'OneDrive\\Documents\\resume.pdf'), so the folder itself records where each one came from and same-named files never collide. Deliberately OUTSIDE the OneDrive tree: staging files you intend to delete should not sync to the cloud, and keeping it out of manage_files.roots means the assistant can never reach back into it. Created automatically on first use."
+    },
+    "manage_files": {
+      "roots": [
+        "C:\\Users\\tyson\\OneDrive",
+        "C:\\Users\\tyson\\Downloads"
+      ],
+      "_comment": "The ONLY folders open_file/move_file/rename_file/delete_file may touch. This is the hard guarantee, enforced in Python by tools._resolve_managed_path(), NOT by the tool schema wording - the open_app bug (docs/BUGS.md) is the standing proof that schema text only pressures the model and never binds it. Paths are resolve()d before the containment check, so '..', symlinks, and Windows junctions are compared as what they actually point at. Kept as a SEPARATE list from search_files.roots on purpose: widening what you can search should not silently widen what can be deleted. Narrow this (e.g. to just Downloads) if you want write access somewhere tighter than search."
+    },
+    "calendar_events": {
+      "cli": "claude",
+      "allowed_tools": "mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__search_events,mcp__claude_ai_Google_Calendar__list_calendars",
+      "timeout_seconds": 90,
+      "_comment": "Read-only Calendar lookup, same headless-CLI pattern as web_search. allowed_tools names verified live (see docs/BUGS.md/CLAUDE.md Phase 4)."
+    },
+    "create_calendar_event": {
+      "cli": "claude",
+      "allowed_tools": "mcp__claude_ai_Google_Calendar__create_event,mcp__claude_ai_Google_Calendar__list_calendars",
+      "timeout_seconds": 90,
+      "_comment": "Writes a real event - gated by a typed y/n confirmation in create_calendar_event() before this ever runs. allowed_tools deliberately excludes list_events/search_events/delete - creation only. Tool name verified live (it does create events), but the duplicate-event fix (_NO_DUPLICATE_INSTRUCTION) has NOT been re-verified live yet - see docs/BUGS.md."
+    },
+    "delete_calendar_event": {
+      "cli": "claude",
+      "allowed_tools": "mcp__claude_ai_Google_Calendar__search_events,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,mcp__claude_ai_Google_Calendar__delete_event",
+      "timeout_seconds": 90,
+      "_comment": "Deletes a real event - gated by a typed y/n confirmation in delete_calendar_event() before this ever runs. Grants search/list so Claude can find the event to delete, plus delete_event - deliberately excludes create_event/update_event to keep this tool scoped to deletion only. allowed_tools NAMES ARE UNVERIFIED - not yet tested live. Verify against a disposable test event before trusting it on anything you care about."
+    },
+    "gmail_search": {
+      "cli": "claude",
+      "allowed_tools": "mcp__claude_ai_Gmail__search_threads,mcp__claude_ai_Gmail__get_thread,mcp__claude_ai_Gmail__get_message",
+      "timeout_seconds": 90,
+      "_comment": "Read-only Gmail search/read - deliberately excludes send_message, reply, forward, trash, label, and draft tools. allowed_tools NAMES ARE UNVERIFIED, same caveat as calendar_events above."
+    },
+    "notion_search": {
+      "cli": "claude",
+      "allowed_tools": "mcp__claude_ai_Notion__notion-search,mcp__claude_ai_Notion__notion-fetch,mcp__claude_ai_Notion__notion-list-recent-pages,mcp__claude_ai_Notion__notion-query-data-sources",
+      "timeout_seconds": 120,
+      "_comment": "Read-only Notion search/read, same headless-CLI pattern as gmail_search. Note the name shape: underscores up to the server ('mcp__claude_ai_Notion__'), then HYPHENS inside the tool name, unlike the all-underscore Google connector tools. search finds pages, fetch reads one, list-recent-pages covers 'what did I just edit', query-data-sources covers Notion databases. Deliberately excludes every write tool (create-pages, update-page, duplicate-page, move-pages, create-comment, create-database, update-data-source). Timeout is 120s not 90s: search-then-fetch is two round trips to Notion, so it runs longer than a Gmail or Calendar lookup."
     }
   }
 }

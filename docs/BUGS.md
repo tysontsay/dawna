@@ -1,0 +1,544 @@
+# Bug log
+
+Every bug found and fixed on this project, in one place, so `CLAUDE.md` and the
+roadmap can stay short status summaries instead of carrying the full story each
+time. `docs/CODEBASE.md` still explains bugs inline where they're the *reason*
+a piece of code looks the way it does — this file is the narrative version:
+what broke, why, how it was found, how it was fixed, and whether the fix has
+actually been verified live.
+
+Newest first.
+
+---
+
+## Conversation memory made the model stop re-checking, even when challenged (Phase 5)
+
+**Symptom:** Live, via the real hotkey/voice path: asked "what's on my
+calendar for Saturday", got a correct-shaped tool-backed answer. Asked again
+worded differently a few minutes later ("What do I have on Saturday?"), got
+back the *exact same sentence, word for word*. Then asked twice more,
+directly challenging it ("Are you sure there's nothing else?", "Are you sure
+there's two hangouts with Chris?") — both times it confidently reaffirmed the
+same answer, once phrased as *"According to my last check..."*.
+
+**Investigation:** The terminal log settled the "was the tool even called"
+question — the first Saturday question has a `Tool call: calendar_events(...)`
+line, **none of the next three do**. The model was answering from the
+conversation history `ConversationMemory` (this same phase) now supplies to
+`llm.run()`, never calling `calendar_events` again — including on the two
+utterances that explicitly asked it to double-check.
+
+Rather than editing `_SYSTEM_PROMPT` speculatively and calling it done — see
+the `open_app` entry below, where that was explicitly decided against without
+a reproduction — the real local Ollama (`qwen2.5:7b-instruct`, already
+running, no external cost) was queried directly: same history, same three
+follow-ups, 5 trials each, checking only whether `calendar_events` appears in
+`tool_calls` (never actually executing it). Two prompt wordings were compared
+against the original:
+
+| Follow-up | Original | +explanatory paragraph | +`CRITICAL:` imperative wording |
+|---|---|---|---|
+| "What do I have on Saturday?" (plain rephrase) | 0/5 | 0/5 | **0/5** |
+| "Are you sure there's nothing else?" | 0/5 (live) | 4/5 | 5/5 |
+| "Are you sure there's two hangouts with Chris?" | 0/5 (live) | 1/5 | 5/5 |
+
+**Root cause:** `ConversationMemory` stores only past question/answer *text*,
+deliberately excluding tool-call/tool-result messages, on the reasoning that a
+follow-up needing fresh data would still have to trigger a real tool call
+since no raw tool data sits in context to reuse. That reasoning had a gap:
+nothing told the model a plausible-sounding **prior answer** shouldn't be
+treated as good enough on its own — and for a 7B instruct model, repeating a
+confident-looking earlier answer is cheaper than another 15-20s tool round
+trip.
+
+**Fix, and its real limits:** Added a `CRITICAL:`-prefixed imperative
+paragraph to `llm.py`'s `_SYSTEM_PROMPT` telling the model any calendar/email/
+file/notes/app question must re-call the relevant tool, treating every such
+question as if asked for the first time. Measured effect: **reliably fixes
+explicit "are you sure" challenges (5/5 both)**. **Does NOT fix the plain
+rephrase case** — stayed 0/5 across every wording tried, including this one.
+Shipped anyway because it demonstrably helps the cases it helps and cannot
+make the unfixed case worse, but the plain-rephrase gap is real and open, not
+silently assumed fixed.
+
+**Verified against the real model (not yet the full live UI path)** — the
+table above is direct Ollama queries with the same message shape production
+code sends, not a mock. Still needs a live spoken re-run of the same
+sequence, plus the plain-rephrase case tracked as a known gap rather than a
+false "done."
+
+**Lesson that generalizes:** this project's standing lesson (tool-calling is
+non-deterministic, one passing test proves little) applies to *not* calling a
+tool too — and unlike most bugs in this log, this one had a cheap way to
+actually measure a fix's effect before shipping it (the real model is
+sitting on `localhost`, free to query), which is worth doing before trusting
+prompt-wording changes rather than after.
+
+---
+
+## `calendar_events` silently merged a duplicate event into one mention (Phase 5)
+
+**Symptom:** Discovered as a side effect of the bug above. Google Calendar
+genuinely has two identical "hang out with Chris" events at the same 5-9pm
+slot on the same Saturday — almost certainly a duplicate from the
+`create_calendar_event` double-creation bug further down this log, not two
+real plans. The very first (correct, tool-backed) `calendar_events` answer
+folded them into one mention: *"hang out with Chris from 5:00 PM to 9:00
+PM."* Not wrong information exactly — Claude's synthesis reasonably declined
+to say "you have two identical hangouts" — but it also means a
+duplicate-event bug can sit in the calendar invisibly, never surfaced just by
+asking about that day.
+
+**Fix:** Extended `_CALENDAR_LOOKUP_INSTRUCTION` (`tools.py`) to say that two
+events sharing the same title and exact same start/end time are likely
+duplicates, and to report that — and how many — instead of quietly combining
+them into one mention.
+
+**Verified live:** asked about Saturday the 22nd again, the overlay's answer
+included *"There's also another entry with a similar title, so it might be a
+duplicate."* — the exact behavior the instruction asks for, on the first
+live retry. The Chris event itself still needs manual cleanup in Google
+Calendar: `delete_calendar_event` will refuse to pick one, since the
+description matches two identical events and `_DELETE_SAFETY_INSTRUCTION`
+is deliberately biased to refuse rather than guess which one to remove.
+
+---
+
+## `open_app` occasionally skips calling the tool and guesses instead (Phase 5)
+
+**Symptom:** Live, via the real hotkey/voice path: "Open Discord please." was
+transcribed correctly and got back *"Discord is not installed on your
+computer."* — even though `discord` is a valid, working allowlist entry (the
+same exchange happened for Notion first, which is also a valid, working
+entry). The console log showed only **one** `POST /api/chat` call and no
+`Tool call: open_app(...)` line at all, meaning the model answered directly
+on the first round instead of calling the tool.
+
+**Investigation:** Confirmed both allowlist entries work outside the model
+entirely — `discord`'s command launches the real process, and `notion`'s
+Microsoft Store app ID still matches `Get-StartApps` output and launches
+directly. Then tried to reproduce through the real `llm.run()` loop:
+
+| Attempt | Result |
+|---|---|
+| `"Open Discord"` / `"Open Discord please."`, no history, 13 combined calls | 13/13 correctly called `open_app` |
+| Same, with a fabricated history turn simulating a prior bad "Notion is not installed" answer (to test whether a bad answer earlier in the same session, now replayed via Phase 5's `ConversationMemory`, could bias a later unrelated request) | 8/8 still correctly called `open_app` |
+
+**Root cause: not identified.** Could not reproduce the skip in 21 combined
+attempts, including one hypothesis specifically aimed at the new Phase 5
+memory feature (a bad answer poisoning later turns via replayed history) —
+that hypothesis did not reproduce it either. Most likely the same class of
+tool-calling non-determinism as the `open_app` substitution bug and the
+`drive_search` bug further down this log, just a different failure shape
+(skipping the call and guessing, rather than substituting a different app).
+`_SYSTEM_PROMPT` in `llm.py` currently tells the model how to *report* a tool
+result but never explicitly says it must *call* `open_app` for any "open X"
+request rather than answer from its own assumptions about installed apps —
+a plausible but unconfirmed contributing factor.
+
+**Fix: none yet, logged for recurrence tracking.** Tyson's call: don't change
+`_SYSTEM_PROMPT` speculatively without being able to reproduce the failure
+first. If this recurs, the next things to try are (a) adding an explicit
+"you MUST call open_app for any request to open an application — never
+state whether an app is or isn't installed without calling it" line to
+`_SYSTEM_PROMPT`, same shape as the fix below, and (b) checking whether it
+correlates with any particular phrasing, app name, or session length.
+
+---
+
+## `calendar_events` reported a busy day as empty (Phase 4)
+
+**Symptom:** Asked out loud what was on the calendar for next Sunday, the
+assistant answered that **Sunday August 23rd was empty** — while a real
+`Work` shift (11:00 AM–3:00 PM) sat on that exact day. It resolved the vague
+date *correctly* and still missed the event, so this was not a date-parsing
+problem. Tyson's first read was a CLI or connection fault.
+
+**Investigation:** Ruled out the connector by querying Google Calendar
+directly, outside the app: the Aug 23 `Work` event was present on the primary
+calendar, so the data was reachable. Then reproduced the *shape* of what the
+headless Claude session would have seen by driving the same MCP tools
+`allowed_tools` grants:
+
+| Call | Result |
+|---|---|
+| `list_events` with an explicit Aug 17–Sep 1 range | Aug 23 `Work` **present** |
+| `list_events` unbounded, `pageSize: 10` | last event is **Aug 22 17:00** — Aug 23 absent |
+| same, page 2 via `nextPageToken` | Aug 23 `Work` is the **2nd item** |
+
+**Root cause: silent pagination truncation.** `calendar_events` told Claude
+*what* to look up but never *how*, so it followed the Calendar MCP tool's own
+description — which says **"Time constraints should not be specified unless
+requested by the user"** and recommends **`pageSize: 10`**. That yields an
+unbounded, 10-event first page. Six daily `Working` events created that same
+morning (Aug 17–22) filled the page exactly, pushing Aug 23 onto page 2, which
+nothing ever fetched. Claude then truthfully reported what it had seen.
+
+The nasty part: **correctness depended on how crowded the days *before* the one
+asked about happened to be.** The identical question would have answered
+correctly a week earlier, and broke silently the moment a recurring shift was
+added — no error, no timeout, just a confident wrong answer. Reporting absence
+is exactly where a truncated list is indistinguishable from an empty one.
+
+**Fix:** Added `_CALENDAR_LOOKUP_INSTRUCTION` to `calendar_events`'s prompt:
+always bound the lookup with explicit `startTime`/`endTime` for the period
+asked about in the calendar's own time zone, keep following `nextPageToken`
+until the period is covered, and **only report a day as free after a query
+bounded to that specific day came back empty**. Applied to
+`delete_calendar_event` too — it searches the same paginated `list_events` to
+find its target, so it had identical exposure (there truncation fails *safe*,
+since `_DELETE_SAFETY_INSTRUCTION` makes it refuse rather than delete the
+wrong thing, but "I couldn't find it" about an event that exists is still
+wrong). Kept on a single line, per the newline bug further down this file.
+
+**Verified live, same query that failed:** now returns *"Work — 11:00 AM to
+3:00 PM"* for Aug 23, and states its date assumption unprompted. 20.6s.
+
+**Lesson that generalizes:** an MCP tool's own description is guidance aimed at
+a general interactive session, and it can be actively wrong for a specific
+use. "Don't specify time constraints" is reasonable when a human is there to
+say "check next week too"; in a one-shot headless call answering a question
+about a *specific day*, it's the bug. Where a tool's default could silently
+truncate, say so in the prompt — and be especially suspicious of any tool
+reporting that **nothing** exists.
+
+---
+
+## The model denied its own tool results (Phase 4b)
+
+**Symptom:** Asked out loud to "open Claude", the app *did* open Claude — and
+then the assistant answered: *"It seems there was a misunderstanding. Claude is
+not a tool or application that I can open. I am Qwen, created by Alibaba Cloud,
+and I don't have the ability to open other applications or software."*
+
+**Investigation:** Reproduced without launching anything by replaying
+`llm.run()`'s two-call pattern manually. Call 1 was correct —
+`open_app(name='claude')` fired exactly as it should. The failure was entirely
+in call 2, where the model receives the tool result and turns it into a
+sentence. Ruled out, each with repeated trials because tool-calling is
+non-deterministic:
+
+| Hypothesis | Result |
+|---|---|
+| Tool-result message is missing `tool_name` | Still denied, 0/3 |
+| Tool result string too weak ("Opened claude") | Assertive wording still denied, 0/3 |
+| It's the word "Claude" triggering an identity reflex | **No** — "open spotify" also failed 2/3 with *"as a text-based AI, I don't have direct access to open applications"* |
+
+That last row is the important one: this was never really about Claude. The
+real cause is that **`llm.py` had no system prompt at all** — `messages`
+started directly with the user turn. With nothing establishing that its tools
+really execute, `qwen2.5:7b-instruct` falls back on its generic
+chat-assistant persona and treats the tool result as hypothetical.
+
+**Fix:** Added `_SYSTEM_PROMPT` in `src/assistant/llm.py`, stating that the
+tools are real and already executed, that a tool result is an accomplished
+fact to report in one short sentence, and that it should never mention which
+model it is. Measured after: "open claude" 3/3 correct, "open spotify" 3/3
+correct, and re-verified through the real `llm.run()` (not just a replay)
+along with `get_current_time` and a no-tool arithmetic question, which were
+unaffected. Answers also got noticeably shorter, which suits reading them
+aloud later.
+
+**Lesson, again:** the same one this log keeps recording — one passing test
+proves very little. "Open Claude" had never been tried before this; the
+Phase 2 verification used other apps and happened to land on the 1-in-3 that
+worked.
+
+---
+
+## Two mics on screen at once after clicking Confirm (Phase 4b)
+
+**Symptom:** Right after clicking **Confirm**, the card showed *two* mic
+glyphs stacked — an orange (gate-coloured) one at the top and a grey
+(processing-coloured) one below it — plus a leftover fragment of the confirm
+text and the Cancel/Confirm buttons still sitting there. Tyson: *"I don't
+know why there are two mic buttons. It just doesn't look quality."*
+
+**Root cause:** The window wasn't shrinking when the body panel hid.
+Reproduced and measured: the widget stayed `512x281` after
+`body.setVisible(False)`, exactly its confirm-state height. Because the
+window has `WA_TranslucentBackground`, the region the panel used to occupy
+was never repainted, so the *old* confirm frame's pixels stayed on screen
+while the new compact row painted over the top — hence two mics. Qt won't
+shrink a top-level window to its `sizeHint` on its own.
+
+**Fix:** `outer.setSizeConstraint(QLayout.SetFixedSize)` on the overlay's
+outer layout, so the window tracks its content exactly — growing when a panel
+appears and, critically, shrinking when it goes. The fixed width moved from
+the window to the card (`card.setFixedWidth`) so the constraint has a stable
+width to work from, and `_place()` now calls `layout().activate()` before
+reading `height()`, since otherwise it can position using the *previous*
+state's height. Verified: 262 → 132 on the transition, and the artifact is
+gone from the screenshot.
+
+---
+
+## The overlay had no loading state after Confirm (Phase 4b)
+
+**Symptom:** Clicking **Confirm** on a calendar write left the confirm panel
+on screen, buttons and all, completely unchanged for 30-60 seconds. Tyson:
+*"I don't actually know if it's working or not. It's just stale. And then
+after it finishes, it gives me the green line."*
+
+**Root cause:** Answering the gate unblocks the worker thread, which then
+goes straight into a headless Claude call — but nothing told the overlay to
+change state, so it kept showing the panel until `show_response()` fired at
+the very end.
+
+**Fix:** `Overlay._answer()` now calls `show_processing()` immediately after
+invoking the answer callback, so the shimmer runs for the whole tool call.
+In the tkinter version this had to be deferred via `after(0, ...)` because
+the handler was deleting the canvas items it was running inside; on Qt it can
+be called directly. Verified: state is `processing` 200ms after the click and
+still `processing` while the tool runs.
+
+---
+
+## Overlay was rewritten from tkinter to Qt (Phase 4b)
+
+**Symptom:** Two rounds of visual fixes to the tkinter overlay still left
+Tyson saying *"I still hate the UI, it looks low quality."* Fair — see the
+entry below for the first round.
+
+**Root cause:** A framework ceiling, not a tuning problem. tkinter cannot do
+drop shadows, true rounded window corners, letter-spacing, hover transitions,
+or text rendering anywhere near a browser's. Everything the approved mockup
+depended on visually was in the set tkinter can't express.
+
+**Fix:** Rewrote the UI layer on **PySide6 (Qt)** — a new ~100MB dependency,
+flagged before installing per CLAUDE.md. The card is a stylesheet-styled
+`QFrame` with `border-radius`, a real `QGraphicsDropShadowEffect`, and proper
+hover/pressed button states; only the mic + waveform row is still
+hand-painted, now with an antialiased `QPainter`. `theme.py` became a Qt
+stylesheet, `bridge.py` swapped `root.after(0, ...)` for a Qt signal with
+`Qt.QueuedConnection`, `main.py` swapped `tk.Tk`/`mainloop()` for
+`QApplication`/`app.exec()`, and `response_window.py` became a Qt window.
+`tools.py`, `llm.py`, and the confirm mechanism's *design* were untouched.
+
+**Gotcha found while testing:** `QTimer.singleShot()` called from a worker
+thread silently never fires — there's no event loop on that thread. This is
+exactly what `UiBridge.post()` is for, and it's the Qt equivalent of the
+tkinter rule that you may not touch a widget off the GUI thread. It bit the
+test harness, not the app (which always goes through the bridge), but it's
+an easy mistake to repeat.
+
+**Verified:** every state screenshotted and reviewed; confirm round-trip
+(worker thread blocking on `threading.Event` while `app.exec()` runs on the
+main thread) correct for Confirm → `True` and Cancel → `False`; the
+post-confirm loading state; open-in-window spawning the subprocess and
+dismissing the card; the response window subprocess; and `main.py` starting
+cleanly with the hotkey registered.
+
+---
+
+## Overlay panels looked nothing like the approved design (Phase 4b, tkinter era)
+
+**Symptom:** The first working overlay rendered its response/confirm panels as
+grey Tk widgets under the styled pill — tiny unrecognisable mic glyph, cramped
+text, a default 1990s-looking button. Tyson's words: *"the graphic for the
+answer is really bad… the mic you can barely tell is a mic."*
+
+**Root cause:** The panels embedded real `tk.Frame`/`Label`/`Button` widgets
+into the canvas. Tk widgets can't do rounded corners, exact hover colours, or
+fine padding control, so no amount of configuration was going to make them
+match the design. The mic glyph was separately just drawn far too small
+(~11px across) to read at a glance.
+
+**Fix:** Everything is now drawn on the single canvas — including body text
+(`create_text` with `width=` for wrapping) and buttons (a rounded rect + a
+centred text item sharing a tag, with `tag_bind` for click and hover). Hit
+testing becomes our job rather than Tk's, which is a fair trade for two
+buttons. Also: pill widened 300 → 420px, mic glyph redrawn about 1.7x larger
+with a proper cradle arc and base, and real type scale/padding.
+
+**Verified** by screenshotting every state and reviewing them, rather than
+assuming — and the canvas buttons were re-tested for real clicks
+(`event_generate('<Button-1>')` routed through Tk's own hit-testing), since
+the previous `.invoke()`-based test no longer applied once they stopped being
+Button widgets.
+
+**Still true, and worth knowing:** Tk cannot do drop shadows, true rounded
+*window* corners (the transparent-colour trick approximates it), letter
+spacing, or a browser's font rendering. The overlay is much closer to the
+design now but will never be pixel-identical to the HTML mockup.
+
+---
+
+## `notion_search` intermittently reports an internal Notion timeout (Phase 4)
+
+**Symptom:** Live two-way test (direct `tools.notion_search()` call, then three
+prompts through the real `llm.run()` loop) found 2 of 4 calls came back with
+Claude's own natural-language explanation that the Notion search timed out
+("It seems that the search in Notion timed out..."), instead of an answer.
+The other 2 — including the identical roadmap-lookup query, called directly —
+succeeded and returned correct, detailed answers.
+
+**Not a Python-level timeout:** every call exited 0 within
+`timeout_seconds` (120s). `_run_headless_claude()`'s own timeout message
+("... timed out after Ns") never appeared - Claude's headless session
+returned a normal answer, and that answer just happened to report a stall on
+the Notion side (workspace-wide `notion-search` calls, specifically; the
+`notion-list-recent-pages` query succeeded both times it was tried).
+
+**Root cause:** Not investigated further - could be Notion API-side latency,
+rate limiting from four connector calls in quick succession during the test,
+or the workspace being large enough that a full-text search occasionally
+doesn't return in time. No code defect found on this project's side.
+
+**Fix:** None yet - same class of finding as the `open_app`/tool-calling
+non-determinism lesson elsewhere in this log: one passing test proves very
+little, and this one is intermittent rather than reliably broken. Left as-is
+for now since the tool does work most of the time and degrades to a spoken
+"it timed out, try again" rather than a crash or wrong answer.
+
+**Status: usable but flaky.** If this keeps recurring in real use, consider
+(a) bumping `notion_search`'s `timeout_seconds` further, or (b) adding a
+one-shot retry instruction to the prompt (same shape as `web_search`'s
+`_FRESHNESS_INSTRUCTION` / `create_calendar_event`'s
+`_NO_DUPLICATE_INSTRUCTION` - telling Claude explicitly to retry once on an
+internal tool timeout before giving up, since it doesn't do so on its own).
+
+---
+
+## `create_calendar_event` created duplicate events (Phase 4)
+
+**Symptom:** Asking to add "work from 5 to 9 on Wednesday and Thursday"
+created **four** calendar events instead of two.
+
+**Investigation:** The console log showed only one `Tool call:
+create_calendar_event(...)` line and one confirmation prompt (`y` typed
+once, correctly) — so this wasn't `llm.py`'s dispatch loop calling the tool
+twice, and it wasn't the double-`y` typing that seemed suspicious at first
+either (the user thought the prompt hadn't registered and retyped `y`, but by
+the time that happened the single `_confirm_yes_no()` call had already
+returned and the ~4-minute headless call was already running — that second
+keystroke went nowhere). The real cause: the headless Claude session itself
+invoked the Calendar MCP's `create_event` tool twice per day within that one
+`-p` call.
+
+**Fix:** Added `_NO_DUPLICATE_INSTRUCTION` to `create_calendar_event`'s prompt
+in `src/assistant/tools.py`, telling Claude explicitly to create each distinct
+event exactly once and never retry within a request. Same fix shape as the
+`web_search` freshness bug below — granting a tool doesn't limit how many
+times Claude chooses to use it, only telling it does.
+
+**Status: not yet re-verified live.** Retesting would create more real
+events, so this hasn't been confirmed against a real write since the fix
+landed. Do a real spoken "create an event" test before trusting it, and clean
+up the 2 duplicate "Work" events already sitting on Aug 19/20 if that hasn't
+happened yet.
+
+---
+
+## `drive_search` — Ollama wouldn't reliably call it (Phase 4)
+
+**Symptom:** Feeding real prompts through `llm.run()` (not just calling the
+Python function directly) found Ollama skipped calling `drive_search` for
+"what is the most recent file in my drive" and the same phrase with "Google
+Drive" spelled out — twice in a row, it answered "I don't have access"
+instead. "Search my drive for my resume" *did* trigger it correctly.
+
+**Root cause:** Same class of non-determinism as the `open_app` bug below —
+`qwen2.5:7b-instruct` doesn't reliably map every reasonable phrasing to the
+right tool call, and "list the most recent X" phrasing specifically didn't
+land.
+
+**Fix:** None attempted — removed instead. Tuning the schema wording to fix
+this would have been the standard move (see the `open_app` bug below for that
+approach working), but Drive search wasn't judged useful enough day-to-day to
+be worth the investment. Removed from `tools.py`, `llm.py`'s dispatch table,
+and `config/default_config.json`. Same judgment already made about
+`search_files` in Phase 2.
+
+---
+
+## `web_search` — stale weather data (Phase 3)
+
+**Symptom:** A real test asking for NYC weather at ~5am got back an 83°F
+reading — actually a cached afternoon snippet, not the current temperature.
+
+**Root cause:** `--allowedTools "WebSearch"` alone returns cached
+search-engine snippets. Granting `WebFetch` too wasn't enough by itself — left
+to its own judgement, Claude still defaults to the cheaper snippet-only path
+unless told otherwise.
+
+**Fix:** Added `WebFetch` to `allowed_tools`, plus `_FRESHNESS_INSTRUCTION`
+appended to the query telling it to verify time-sensitive answers with a live
+page fetch. Verified 3/3 after the fix. Cost: ~30-60s per call instead of
+~15-20s, since it's genuinely cross-checking instead of trusting the first
+snippet.
+
+---
+
+## `web_search` — a newline silently broke `--allowedTools` (Phase 3)
+
+**Symptom:** Found while fixing the bug above — joining
+`_FRESHNESS_INSTRUCTION` onto the query with `"\n\n"` made the CLI claim it
+had *no* search permission at all, even though `--allowedTools` was set
+correctly.
+
+**Root cause:** A Windows-specific argument-passing quirk: the multi-line
+argument silently breaks when it passes through `claude.CMD` (an npm
+batch-script wrapper) via Python's `subprocess.run()`. The identical
+multi-line text worked fine typed directly into a shell — this is specific to
+how Python builds the Windows command line for a list of arguments through a
+`.CMD` wrapper, not a Claude Code bug.
+
+**Fix:** Keep any appended instruction on a single line. This constraint now
+applies to every tool that shells out via `_run_headless_claude()` — see
+`docs/CODEBASE.md`'s `web_search` section.
+
+---
+
+## `main.py` had no single-instance guard (Phase 3)
+
+**Symptom:** Two copies of the app were accidentally left running
+simultaneously during testing. Windows' hotkey hook lets multiple processes
+register the same key, so one hold-to-talk triggered both — concurrent GPU
+transcriptions and concurrent `web_search` calls competing for CPU/network.
+Almost certainly why a search "took extremely long" once.
+
+**Fix:** Ported `echo-type`'s `_acquire_single_instance()` pattern: a named
+Windows mutex (`LocalVoiceAssistant_SingleInstance`) checked at startup via
+`kernel32.CreateMutexW`. A second launch sees `ERROR_ALREADY_EXISTS`, logs a
+warning, and exits before touching the GPU, mic, or hotkey hook. Verified: ran
+two processes back-to-back, first got `already_running: False`, second got
+`True`.
+
+---
+
+## `open_app` substituted the wrong app (Phase 2)
+
+**Symptom:** Asking to open an app that wasn't in the allowlist (e.g. asking
+for Discord) made the model substitute a *different*, allowlisted app (VS
+Code or Claude) instead of reporting it as unavailable — in 9 of 15 measured
+attempts.
+
+**Root cause:** The schema's parameter description said `"Must be one of:
+<list>"`. The model read that as an instruction to always pick something from
+the list, rather than a constraint on what would actually be launched.
+
+**Fix:** Changed the wording to explicitly say "do NOT substitute a different
+app... pass their name through anyway and the tool will report it as
+unavailable." Dropped to 0 of 15 with no loss in recognizing apps that
+actually are installed. No `"enum"` in the schema either, for the same
+reason — it pressures the model toward the listed values without Ollama
+actually enforcing it. The hard guarantee was always in `open_app()` itself,
+which can only ever launch a command already written in config — this was a
+*behavioral* guardrail bug, not a security one.
+
+**Lesson that generalizes:** tool-calling is non-deterministic. This bug (and
+`search_files`'s below) were only caught by repeating the same prompt multiple
+times — one passing test proves very little.
+
+---
+
+## `search_files` pointed at an empty folder (Phase 2)
+
+**Symptom:** Searches came back empty even for files that definitely existed.
+
+**Root cause:** Scoped to `C:\Users\tyson\Documents`, which is an empty local
+stub — OneDrive had redirected the real Documents folder elsewhere.
+
+**Fix:** Repointed `search_files.roots` in config to the actual OneDrive
+paths (`OneDrive\Desktop`, `OneDrive\Documents`) plus `Downloads`.

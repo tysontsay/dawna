@@ -9,6 +9,7 @@ llm.py's dispatch table maps each tool name back to the function here.
 """
 
 import datetime
+import os
 import shutil
 import subprocess
 import tempfile
@@ -45,6 +46,13 @@ def search_files(query: str, cfg: dict) -> str:
     if not terms:
         return "No search text given."
 
+    # Quarantined files are excluded. They're the ones the user has already
+    # said to get rid of, so surfacing them in "find my resume" would put the
+    # discarded copy alongside the real one - and the model choosing the wrong
+    # one of those is exactly the mistake quarantine exists to make cheap.
+    # Skipped rather than merely deprioritised: this folder is a bin.
+    quarantine = _quarantine_folder(cfg)
+
     matches: list[str] = []
     missing: list[str] = []
     for root in roots:
@@ -52,6 +60,8 @@ def search_files(query: str, cfg: dict) -> str:
             missing.append(str(root))
             continue
         for path in root.rglob("*"):
+            if quarantine is not None and path.is_relative_to(quarantine):
+                continue
             name = path.name.lower()
             if all(term in name for term in terms) and path.is_file():
                 matches.append(str(path))
@@ -92,6 +102,432 @@ SEARCH_FILES_SCHEMA = {
                 },
             },
             "required": ["query"],
+        },
+    },
+}
+
+
+# --- file management (Phase 5) --------------------------------------------
+#
+# These are the first tools that modify the user's filesystem, so the safety
+# model matters more than the features. Three layers, in order of how much
+# they're trusted:
+#
+#   1. _resolve_managed_path() - the HARD guarantee, in Python. Every path the
+#      model supplies is resolved and checked to be inside a configured root.
+#      Nothing else in this section touches a path that didn't come through it.
+#      This is the same lesson as the open_app allowlist (see BUGS.md): the
+#      schema wording only *pressures* the model, it never enforces anything.
+#   2. The confirm gate - a human sees the exact resolved path before any
+#      write happens.
+#   3. The Recycle Bin - deletes are recoverable, so even a wrong answer to
+#      the gate isn't final.
+#
+# Layer 1 is the one that has to be right. The model is choosing paths from
+# `search_files` output it may have mis-copied, from a spoken request that may
+# have been mis-transcribed - so "the model asked for it" is never sufficient
+# reason to touch a file.
+#
+# Note on the `confirm=None` defaults below: the calendar write tools spell
+# this `confirm=DEFAULT_CONFIRM`, but they're defined further down the file,
+# *after* that name exists. These sit above it, so they take None and fall
+# back to DEFAULT_CONFIRM inside the body, where the global is resolved at
+# call time. Same behaviour, and the injected-callable contract is unchanged.
+
+
+# Opening a file hands it to whatever Windows has registered for that
+# extension - which for these means "execute this code". `run_shell_command`
+# was dropped in Phase 3 specifically to remove arbitrary code execution from
+# this project; open_file() on a freshly-downloaded .exe would quietly put it
+# back, and Downloads is a configured root. Refused outright rather than
+# gated behind a confirmation, because the confirmation text ("open
+# setup.exe?") looks entirely reasonable and tells the user nothing about
+# what they're agreeing to.
+_UNSAFE_OPEN_SUFFIXES = frozenset({
+    ".exe", ".bat", ".cmd", ".com", ".msi", ".scr", ".ps1", ".psm1", ".vbs",
+    ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".jar", ".reg", ".lnk",
+    ".pif", ".cpl", ".msc", ".msp", ".gadget", ".inf",
+})
+
+# Tools whose effects are real enough to need a human in the loop. llm.py
+# reads this to count how many confirmations an utterance is about to trigger,
+# so each gate can say "2 of 5" instead of arriving with no context.
+CONFIRM_REQUIRED = frozenset({
+    "create_calendar_event",
+    "delete_calendar_event",
+    "move_file",
+    "rename_file",
+    "delete_file",
+})
+
+
+def _managed_roots(cfg: dict) -> list[Path]:
+    """The folders file management is allowed to touch, fully resolved.
+
+    Resolved (not just absolute) because the containment check below compares
+    against these: if a root were left as an unresolved path containing a
+    symlink or a junction, a path that really does escape it could still
+    compare as being inside.
+    """
+    settings = cfg["tools"]["manage_files"]
+    return [Path(r).expanduser().resolve() for r in settings["roots"]]
+
+
+def _resolve_managed_path(
+    raw: str, cfg: dict, must_exist: bool = True, must_be_file: bool = True
+) -> tuple[Path | None, str | None]:
+    """Turn a model-supplied path string into a path this project is allowed
+    to act on. Returns (path, None) on success or (None, reason) on refusal.
+
+    The containment check is `resolve()` first, `is_relative_to()` second, and
+    that order is the whole point: resolve() collapses "..", symlinks, and
+    Windows junctions into a real location, so a path like
+    "OneDrive\\..\\..\\Windows\\System32\\drivers\\etc\\hosts" is compared as
+    what it actually points at rather than as the string it was written as. A
+    string-prefix check alone would pass that happily.
+
+    Returns a *reason* rather than raising because the model only ever sees
+    this tool's return value - a refusal it can read and relay to the user is
+    more useful than a traceback it never sees.
+    """
+    if not raw or not raw.strip():
+        return None, "No file path was given."
+
+    try:
+        path = Path(raw.strip().strip('"')).expanduser().resolve()
+    except (OSError, ValueError) as exc:
+        return None, f"That is not a usable file path ({exc})."
+
+    roots = _managed_roots(cfg)
+    if not any(path == root or path.is_relative_to(root) for root in roots):
+        allowed = ", ".join(str(r) for r in roots)
+        return None, (
+            f"Refused: {path} is outside the folders this assistant may "
+            f"manage. Allowed folders are: {allowed}"
+        )
+
+    # Refusing to act on a root itself is separate from the containment check
+    # above, which deliberately allows `path == root` so a root can still be a
+    # move destination. What must never happen is renaming or deleting the
+    # root - one confirmed mistake would take the whole tree with it.
+    if any(path == root for root in roots) and must_be_file:
+        return None, f"Refused: {path} is a top-level managed folder, not a file."
+
+    if must_exist and not path.exists():
+        return None, f"No such file: {path}"
+    if must_exist and must_be_file and not path.is_file():
+        return None, f"Not a file (it may be a folder): {path}"
+
+    return path, None
+
+
+def open_file(path: str, cfg: dict) -> str:
+    """Open a file with its default Windows application. Not confirm-gated:
+    opening a document can't lose data. Executables are refused outright -
+    see _UNSAFE_OPEN_SUFFIXES."""
+    resolved, error = _resolve_managed_path(path, cfg)
+    if error:
+        return error
+
+    if resolved.suffix.lower() in _UNSAFE_OPEN_SUFFIXES:
+        return (
+            f"Refused: {resolved.name} is an executable or script "
+            f"({resolved.suffix}). This assistant does not run programs - open "
+            f"it yourself if you really meant to."
+        )
+
+    try:
+        # os.startfile is the Windows "open with the default handler" call -
+        # the same thing double-clicking does. Deliberately not a subprocess:
+        # there's no command line to get quoting wrong.
+        os.startfile(str(resolved))  # noqa: S606 - path is validated above
+    except OSError as exc:
+        return f"Could not open {resolved.name}: {exc}"
+    return f"Opened {resolved.name}."
+
+
+OPEN_FILE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "open_file",
+        "description": (
+            "Open one existing file with its default application, given its "
+            "full path. Use search_files first to find the path. Cannot open "
+            "programs or scripts."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Full path to the file, as returned by search_files",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+
+def _quarantine_folder(cfg: dict) -> Path | None:
+    """The review folder, resolved, or None if this config has no quarantine
+    block. Returns None rather than raising so a partial config (a test
+    fixture, an old settings.json) degrades to "no exclusions" instead of
+    breaking search entirely."""
+    settings = cfg.get("tools", {}).get("quarantine")
+    if not settings or not settings.get("folder"):
+        return None
+    return Path(settings["folder"]).expanduser().resolve()
+
+
+def _quarantine_target(source: Path, cfg: dict) -> Path:
+    """Where `source` should land inside the quarantine folder.
+
+    Mirrors the file's original location under the quarantine root -
+    "OneDrive\\Documents\\resume.pdf" rather than a flat "resume.pdf" - which
+    does two jobs at once: names stop colliding (three different resume.pdf
+    files stay three files), and the folder itself becomes the record of
+    where everything came from, so putting something back is just dragging it
+    up the same path. A flat folder would need a manifest file to answer
+    "where was this?", and a manifest is one more thing to get out of sync.
+    """
+    quarantine = _quarantine_folder(cfg)
+    if quarantine is None:
+        raise KeyError("config tools.quarantine.folder is not set")
+
+    relative = None
+    for root in _managed_roots(cfg):
+        if source.is_relative_to(root):
+            # root.name keeps the roots apart: OneDrive\... vs Downloads\...
+            relative = Path(root.name) / source.relative_to(root)
+            break
+    if relative is None:
+        # Unreachable via the tools (the source always passed containment
+        # first), but a flat fallback is better than a crash if that ever
+        # stops being true.
+        relative = Path(source.name)
+
+    target = quarantine / relative
+    # Same file quarantined twice: keep both rather than overwriting the
+    # earlier one, which would destroy exactly what this folder exists to
+    # preserve.
+    if target.exists():
+        stem, suffix, n = target.stem, target.suffix, 2
+        while target.exists():
+            target = target.with_name(f"{stem} ({n}){suffix}")
+            n += 1
+    return target
+
+
+def delete_file(path: str, cfg: dict, confirm=None) -> str:
+    """Move one file to the user's quarantine folder. Confirm-gated.
+
+    **This never deletes anything.** Tyson's call, replacing an earlier
+    Recycle Bin implementation: "instead of having a delete thing at all,
+    we just have a separate folder... that I can look over and delete later."
+    It is a strictly better shape for this project, because the realistic
+    failure here is the model picking the WRONG file - a misheard request, a
+    mis-copied path - and containment can't catch that (both roots are full
+    of the user's real files). Quarantine makes that failure cost nothing:
+    the file still exists, in a folder built to be reviewed.
+
+    It also removed two caveats the Recycle Bin version couldn't fix: Windows
+    can bypass the bin entirely (disabled per-drive, or file over the size
+    limit), and the bin is a poor review surface for "what has this thing
+    been touching?".
+
+    The tool keeps the name `delete_file` deliberately - see the schema note.
+
+    Note the destination is NOT model-supplied: it comes from config and is
+    derived from the source. The model chooses only WHAT to quarantine, never
+    where it goes.
+    """
+    confirm = confirm or DEFAULT_CONFIRM
+    resolved, error = _resolve_managed_path(path, cfg)
+    if error:
+        return error
+
+    target = _quarantine_target(resolved, cfg)
+    size_kb = max(1, resolved.stat().st_size // 1024)
+    modified = datetime.datetime.fromtimestamp(resolved.stat().st_mtime)
+    # Modified date is in the gate on purpose: "delete my OLD draft" is a
+    # recency claim, and the date is how a wrong pick gets spotted at a
+    # glance. Path and size alone don't show that.
+    if not confirm(
+        f"Move to the review folder: {resolved}\n"
+        f"({size_kb} KB, last modified {modified:%d %b %Y})"
+    ):
+        return f"Cancelled - {resolved.name} was not moved."
+
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(resolved), str(target))
+    except OSError as exc:
+        return f"Could not move {resolved.name} to the review folder: {exc}"
+    return (
+        f"Moved {resolved.name} to the review folder ({target}). "
+        f"It has NOT been deleted - review and delete it yourself when ready."
+    )
+
+
+# Kept named `delete_file` even though it quarantines, and the choice is
+# worth stating: the schema name is the strongest signal the model has when
+# matching "delete this file" to a tool, and this project already has two
+# logged bugs about the model failing to call the right tool (`open_app`
+# substituting, `drive_search` never firing). A truthful-but-obscure name like
+# `quarantine_file` would trade a real reliability risk for a naming nicety.
+# The description carries the honesty instead - it says plainly that nothing
+# is deleted, which is what the model relays back to the user.
+DELETE_FILE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "delete_file",
+        "description": (
+            "Remove one file from where it currently lives, given its full "
+            "path. The file is NOT deleted - it is moved to the user's review "
+            "folder so they can check it and delete it themselves later. Tell "
+            "the user it was moved for review, not deleted. Asks the user to "
+            "confirm first. Use search_files to find the path. Call this once "
+            "per file - do not guess at paths."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Full path to the file, as returned by search_files",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+}
+
+
+def rename_file(path: str, new_name: str, cfg: dict, confirm=None) -> str:
+    """Rename one file in place, keeping it in its current folder.
+    Confirm-gated."""
+    confirm = confirm or DEFAULT_CONFIRM
+    resolved, error = _resolve_managed_path(path, cfg)
+    if error:
+        return error
+
+    clean = (new_name or "").strip().strip('"')
+    if not clean:
+        return "No new name was given."
+    # A bare file name only. Accepting a path here would make "rename" a
+    # covert move - potentially out of the managed roots - so the two stay
+    # separate operations with separate confirmations.
+    if any(sep in clean for sep in ("/", "\\")) or clean in (".", ".."):
+        return (
+            f"Refused: {clean!r} looks like a path, not a file name. Use "
+            f"move_file to put a file in a different folder."
+        )
+
+    target = resolved.with_name(clean)
+    if target == resolved:
+        return f"{resolved.name} is already called that - nothing to do."
+    if target.exists():
+        return f"Refused: {clean} already exists in {resolved.parent} - it would be overwritten."
+
+    if not confirm(f"Rename: {resolved}\n         to: {clean}"):
+        return f"Cancelled - {resolved.name} was not renamed."
+
+    try:
+        resolved.rename(target)
+    except OSError as exc:
+        return f"Could not rename {resolved.name}: {exc}"
+    return f"Renamed {resolved.name} to {clean}."
+
+
+RENAME_FILE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "rename_file",
+        "description": (
+            "Rename one existing file, keeping it in the same folder. Asks "
+            "the user to confirm first. To put a file in a different folder, "
+            "use move_file instead."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Full path to the file, as returned by search_files",
+                },
+                "new_name": {
+                    "type": "string",
+                    "description": (
+                        "The new file name only, with extension, no folders "
+                        "(e.g. 'resume_2026.pdf')"
+                    ),
+                },
+            },
+            "required": ["path", "new_name"],
+        },
+    },
+}
+
+
+def move_file(path: str, destination_folder: str, cfg: dict, confirm=None) -> str:
+    """Move one file into another folder. Confirm-gated.
+
+    Both ends are validated: the source must be a managed file and the
+    destination must be a managed folder, so a move can never be used to
+    carry a file out of the managed roots (or drag one in from outside).
+    """
+    confirm = confirm or DEFAULT_CONFIRM
+    resolved, error = _resolve_managed_path(path, cfg)
+    if error:
+        return error
+
+    folder, error = _resolve_managed_path(
+        destination_folder, cfg, must_exist=True, must_be_file=False
+    )
+    if error:
+        return error
+    if not folder.is_dir():
+        return f"Refused: {folder} is not a folder."
+
+    target = folder / resolved.name
+    if target == resolved:
+        return f"{resolved.name} is already in {folder} - nothing to do."
+    if target.exists():
+        return f"Refused: {resolved.name} already exists in {folder} - it would be overwritten."
+
+    if not confirm(f"Move: {resolved}\n        to: {folder}"):
+        return f"Cancelled - {resolved.name} was not moved."
+
+    try:
+        shutil.move(str(resolved), str(target))
+    except OSError as exc:
+        return f"Could not move {resolved.name}: {exc}"
+    return f"Moved {resolved.name} to {folder}."
+
+
+MOVE_FILE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "move_file",
+        "description": (
+            "Move one existing file into a different folder, keeping its "
+            "name. Asks the user to confirm first. Both the file and the "
+            "destination folder must be inside the user's managed folders."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Full path to the file, as returned by search_files",
+                },
+                "destination_folder": {
+                    "type": "string",
+                    "description": "Full path to the folder to move the file into",
+                },
+            },
+            "required": ["path", "destination_folder"],
         },
     },
 }
@@ -178,6 +614,109 @@ def build_open_app_schema(cfg: dict) -> dict:
     }
 
 
+# --- headless Claude CLI helper --------------------------------------------
+
+
+def _run_headless_claude(
+    label: str, prompt: str, allowed_tools: str, timeout_seconds: int, cli: str
+) -> str:
+    """Shell out to the Claude Code CLI in headless mode ("-p" = print: one
+    prompt in, one answer out, no interactive session) and return its answer
+    as plain text.
+
+    `label` (e.g. "Web search", "Calendar lookup") names the caller in any
+    error message, since the model only ever sees this function's return
+    value, never an exception.
+
+    Shared by every tool that delegates to Claude instead of calling an API
+    directly - `web_search` first, now also the Calendar/Gmail/Drive
+    connector tools. Claude *synthesises* an answer instead of returning raw
+    data, which is what we want to show in the overlay card, and it reuses
+    the existing Claude subscription rather than needing separate API keys
+    for each service.
+    """
+    resolved = shutil.which(cli)
+    if resolved is None:
+        return f"{label} is unavailable: the {cli!r} CLI was not found on PATH."
+
+    # A list, never shell=True: the prompt is passed as one argv element, so a
+    # misheard phrase full of quotes or ampersands is just text, not commands.
+    command = [resolved, "-p", prompt, "--allowedTools", allowed_tools]
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            # Without this, Windows decodes the CLI's output using the legacy
+            # system codepage (cp1252) and mangles anything non-ASCII - "74°F"
+            # came back as "74?F". errors="replace" keeps a bad byte from
+            # raising mid-call.
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            # Run somewhere neutral. Claude Code reads a CLAUDE.md from its
+            # working directory, so launching it inside this repo would make
+            # it follow *this project's* instructions - it really did answer a
+            # test query with "Hi Tyson" before this was set.
+            cwd=tempfile.gettempdir(),
+        )
+    except subprocess.TimeoutExpired:
+        return f"{label} timed out after {timeout_seconds}s."
+    except OSError as exc:
+        return f"{label} could not start: {exc}"
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()[:300]
+        return f"{label} failed: {detail or 'no error output'}"
+
+    answer = result.stdout.strip()
+    return answer or f"{label} returned nothing."
+
+
+# Headless mode means Claude can never ask a clarifying follow-up - it has to
+# act on one shot. Left to itself it sometimes hedges instead of answering, so
+# this pushes it to make a reasonable call on anything ambiguous and say what
+# it assumed, rather than stalling.
+_ONE_SHOT_INSTRUCTION = (
+    "You cannot ask a follow-up question - this is a one-shot request. If "
+    "anything is ambiguous (a date, a name, which item was meant), make the "
+    "most reasonable interpretation and clearly state what you assumed."
+)
+
+
+# Fixes a real miss: "what am I doing next Sunday?" answered "nothing" while a
+# Work shift sat on that exact day. Not a connector or CLI fault - the Calendar
+# MCP's own list_events description says "time constraints should not be
+# specified unless requested by the user" and recommends pageSize 10, so
+# Claude dutifully read an UNBOUNDED, 10-event first page. Six daily "Working"
+# events filled that page exactly, the asked-about day landed on page 2, and
+# nothing fetched page 2 - so it truthfully reported what it had seen.
+#
+# The insidious part is that correctness depended on how crowded the days
+# *before* the one asked about happened to be: the same question answered
+# correctly a week earlier, and silently broke when a recurring shift was
+# added. Bounding the query to the day being asked about is what makes the
+# answer depend on the date instead. Full writeup in docs/BUGS.md.
+#
+# MUST stay on one line (no "\n") - a multi-line argument through claude.CMD
+# silently breaks --allowedTools on Windows. See the newline bug in BUGS.md.
+_CALENDAR_LOOKUP_INSTRUCTION = (
+    "Always bound the lookup with explicit startTime and endTime covering "
+    "exactly the day or period being asked about, in the calendar's own time "
+    "zone. Never list events unbounded and scan the result: an unbounded list "
+    "is paginated, so the day asked about can fall past the first page and "
+    "look empty when it is not. If a response has a nextPageToken and you "
+    "have not yet covered the whole period asked about, keep fetching pages "
+    "before answering. Only report a day or period as free after a query "
+    "bounded to that specific day or period came back empty. If two or more "
+    "events have the same title and the same start and end time, they are "
+    "likely duplicates rather than one event - mention that you found what "
+    "looks like a duplicate and how many, instead of silently combining them "
+    "into a single mention."
+)
+
+
 # --- web search -----------------------------------------------------------
 
 
@@ -199,26 +738,11 @@ _FRESHNESS_INSTRUCTION = (
 
 
 def web_search(query: str, cfg: dict) -> str:
-    """Answer a question that needs current information, by handing it to the
-    Claude Code CLI in headless mode ("-p" = print: one prompt in, an answer
-    out, no interactive session).
-
-    Chosen over a search API because Claude *synthesises* an answer instead of
-    returning a list of links - which is what we want to read (and later
-    speak) back. It reuses the existing Claude subscription rather than
-    needing a new API key.
+    """Answer a question that needs current information.
 
     This is the only tool that sends anything off this machine.
     """
     settings = cfg["tools"]["web_search"]
-
-    cli = shutil.which(settings["cli"])
-    if cli is None:
-        return (
-            f"Web search is unavailable: the {settings['cli']!r} CLI was not "
-            "found on PATH."
-        )
-
     # A single line, deliberately - joining with "\n\n" here silently broke
     # --allowedTools when this argument passes through claude.CMD (an npm
     # batch-script wrapper) via Python's subprocess.run(). The newline
@@ -228,40 +752,9 @@ def web_search(query: str, cfg: dict) -> str:
     # this is specific to how Python's subprocess builds the Windows command
     # line for a list of arguments, not a Claude Code behaviour.
     prompt = f"{query} {_FRESHNESS_INSTRUCTION}"
-
-    # A list, never shell=True: the query is passed as one argv element, so a
-    # misheard phrase full of quotes or ampersands is just text, not commands.
-    command = [cli, "-p", prompt, "--allowedTools", settings["allowed_tools"]]
-
-    try:
-        result = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            # Without this, Windows decodes the CLI's output using the legacy
-            # system codepage (cp1252) and mangles anything non-ASCII - "74°F"
-            # came back as "74?F". errors="replace" keeps a bad byte from
-            # raising mid-search.
-            encoding="utf-8",
-            errors="replace",
-            timeout=settings["timeout_seconds"],
-            # Run somewhere neutral. Claude Code reads a CLAUDE.md from its
-            # working directory, so launching it inside this repo would make
-            # it follow *this project's* instructions - it really did answer a
-            # test query with "Hi Tyson" before this was set.
-            cwd=tempfile.gettempdir(),
-        )
-    except subprocess.TimeoutExpired:
-        return f"Web search timed out after {settings['timeout_seconds']}s."
-    except OSError as exc:
-        return f"Web search could not start: {exc}"
-
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()[:300]
-        return f"Web search failed: {detail or 'no error output'}"
-
-    answer = result.stdout.strip()
-    return answer or "Web search returned nothing."
+    return _run_headless_claude(
+        "Web search", prompt, settings["allowed_tools"], settings["timeout_seconds"], settings["cli"]
+    )
 
 
 WEB_SEARCH_SCHEMA = {
@@ -291,11 +784,334 @@ WEB_SEARCH_SCHEMA = {
 }
 
 
+# --- Google connector tools (Calendar / Gmail / Drive) ---------------------
+
+
+# The exact --allowedTools MCP names in config/default_config.json are a best
+# guess (this session's own connector tools are named e.g.
+# "mcp__claude_ai_Google_Calendar__list_events") and were NOT confirmed live -
+# the connectors were mid-outage when these tools were written. If a call
+# below fails with something like "no permission" or "unknown tool", that
+# naming is the first thing to check. See docs/CODEBASE.md.
+
+
+def calendar_events(query: str, cfg: dict) -> str:
+    """Look up events on the user's Google Calendar - read-only."""
+    settings = cfg["tools"]["calendar_events"]
+    # Single-space joins, never "\n" - see _CALENDAR_LOOKUP_INSTRUCTION.
+    prompt = f"{query} {_CALENDAR_LOOKUP_INSTRUCTION} {_ONE_SHOT_INSTRUCTION}"
+    return _run_headless_claude(
+        "Calendar lookup", prompt, settings["allowed_tools"], settings["timeout_seconds"], settings["cli"]
+    )
+
+
+CALENDAR_EVENTS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "calendar_events",
+        "description": (
+            "Look up events on the user's Google Calendar - upcoming events, "
+            "a specific day, or events matching a search like a person's "
+            "name. Read-only: never creates, changes, or deletes anything."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "What to look up, e.g. \"what's on my calendar "
+                        "tomorrow\" or \"do I have a meeting with Sarah this "
+                        "week\""
+                    ),
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+def _confirm_yes_no(message: str) -> bool:
+    """Block on a typed y/n at the console. This is the fallback confirm
+    implementation - main.py's real run passes the overlay's
+    UiBridge.confirm() instead (a clickable Confirm/Cancel button), so this
+    only fires when nothing else was wired up (e.g. calling a tool directly
+    from a script). Both share the same signature - message in, bool out -
+    on purpose, so either can be dropped in via the `confirm` parameter
+    below without the calling tool caring which one it got.
+
+    Defaults to "no" on anything but an explicit y/yes - including a closed
+    stdin (EOFError), since a tool with real side effects should never fire
+    because confirmation couldn't be asked.
+    """
+    print(message)
+    try:
+        answer = input("Confirm? [y/N]: ").strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes")
+
+
+# Named so llm.py can reference this as the default without reaching into a
+# private, underscore-prefixed symbol.
+DEFAULT_CONFIRM = _confirm_yes_no
+
+
+# A live test asking for "work from 5 to 9 on Wednesday and Thursday" created
+# FOUR events instead of two - one Python-level call, one confirmation, but
+# the headless Claude session called the Calendar MCP's create_event tool
+# twice per day on its own. Telling it explicitly not to duplicate/retry is
+# what actually changes that - same class of fix as web_search's
+# _FRESHNESS_INSTRUCTION, where granting a capability wasn't enough by itself.
+_NO_DUPLICATE_INSTRUCTION = (
+    "Create each distinct event EXACTLY ONCE - call the create-event tool "
+    "exactly one time per distinct day/time described, never more. If the "
+    "request covers multiple days, create exactly one event per day, then "
+    "stop; do not retry or re-create an event you already created in this "
+    "same request, even if you are unsure whether the first call succeeded."
+)
+
+
+def create_calendar_event(details: str, cfg: dict, confirm=DEFAULT_CONFIRM) -> str:
+    """Create an event on the user's Google Calendar - the first tool in this
+    project with a real, irreversible side effect, so it's gated by an
+    explicit confirmation step per CLAUDE.md's safety rules.
+
+    `confirm` defaults to the console y/n but is normally overridden by
+    llm.run()'s own `confirm` argument, which main.py sets to the overlay's
+    UiBridge.confirm() - a clickable Confirm/Cancel button instead of a
+    console prompt. tools.py itself never imports anything UI-related, so
+    it stays testable without a GUI.
+
+    The confirmation echoes back the request text, not the event Claude will
+    actually resolve (date/time/attendees) - we don't have those fields until
+    after the write happens. A known, documented limitation; see
+    docs/CODEBASE.md.
+    """
+    settings = cfg["tools"]["create_calendar_event"]
+    if not confirm(f"Assistant wants to create this calendar event: {details!r}"):
+        return "Cancelled - the user did not confirm creating this event."
+
+    prompt = f"Create this calendar event: {details} {_ONE_SHOT_INSTRUCTION} {_NO_DUPLICATE_INSTRUCTION}"
+    return _run_headless_claude(
+        "Calendar event creation", prompt, settings["allowed_tools"],
+        settings["timeout_seconds"], settings["cli"],
+    )
+
+
+CREATE_CALENDAR_EVENT_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "create_calendar_event",
+        "description": (
+            "Create a new event on the user's Google Calendar. This WRITES "
+            "to a real calendar and asks the user to confirm before it runs "
+            "- expect it to sometimes come back cancelled."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "details": {
+                    "type": "string",
+                    "description": (
+                        "The event as the user described it, e.g. \"meeting "
+                        "with Bob tomorrow at 3pm for an hour\" - include "
+                        "everything they said about title, date, time, "
+                        "duration, and attendees"
+                    ),
+                },
+            },
+            "required": ["details"],
+        },
+    },
+}
+
+
+# Deleting the wrong event is much harder to undo than creating an unwanted
+# one, so this is stricter than _ONE_SHOT_INSTRUCTION: told to refuse and ask
+# rather than guess when a description could match more than one event, and
+# to respect recurring-series boundaries (delete the one occurrence described,
+# not the whole series, unless the user actually asked for that).
+_DELETE_SAFETY_INSTRUCTION = (
+    "Only delete an event if you can identify exactly one unambiguous match. "
+    "If more than one event could match this description, do NOT delete "
+    "anything - instead list the candidates you found and explain the "
+    "ambiguity so the user can be more specific next time. If the matching "
+    "event is part of a recurring series, delete only the single occurrence "
+    "described, not the whole series, unless the user explicitly asked to "
+    "delete the whole series."
+)
+
+
+def delete_calendar_event(details: str, cfg: dict, confirm=DEFAULT_CONFIRM) -> str:
+    """Delete an event on the user's Google Calendar - a real, irreversible
+    side effect, so it's gated by an explicit confirmation step per
+    CLAUDE.md's safety rules, the same as create_calendar_event.
+
+    `confirm` is the same injected dependency create_calendar_event uses -
+    see that docstring for why it's not a direct UI import.
+
+    Unlike create_calendar_event, this also grants search/list tools so
+    Claude can find the event to delete - see _DELETE_SAFETY_INSTRUCTION for
+    why it's told to refuse rather than guess when that search is ambiguous.
+    """
+    settings = cfg["tools"]["delete_calendar_event"]
+    if not confirm(f"Assistant wants to delete this calendar event: {details!r}"):
+        return "Cancelled - the user did not confirm deleting this event."
+
+    # Gets _CALENDAR_LOOKUP_INSTRUCTION too: this tool has to *find* the event
+    # before deleting it, using the same paginated list_events, so it has the
+    # same exposure calendar_events had. Here the truncation fails safe (it
+    # can't find the event, so _DELETE_SAFETY_INSTRUCTION makes it refuse
+    # rather than delete something else) - but "I couldn't find it" about an
+    # event that exists is still wrong, and bounding the search fixes it.
+    prompt = (
+        f"Delete this calendar event: {details} "
+        f"{_CALENDAR_LOOKUP_INSTRUCTION} {_DELETE_SAFETY_INSTRUCTION}"
+    )
+    return _run_headless_claude(
+        "Calendar event deletion", prompt, settings["allowed_tools"],
+        settings["timeout_seconds"], settings["cli"],
+    )
+
+
+DELETE_CALENDAR_EVENT_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "delete_calendar_event",
+        "description": (
+            "Delete an event from the user's Google Calendar. This WRITES "
+            "(deletes) on a real calendar and asks the user to confirm "
+            "before it runs - expect it to sometimes come back cancelled, "
+            "and it will refuse rather than guess if the description matches "
+            "more than one event."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "details": {
+                    "type": "string",
+                    "description": (
+                        "The event to delete as the user described it, e.g. "
+                        "\"the duplicate work event on Wednesday\" or \"my "
+                        "3pm meeting with Bob tomorrow\" - include everything "
+                        "they said that identifies which event they mean"
+                    ),
+                },
+            },
+            "required": ["details"],
+        },
+    },
+}
+
+
+def gmail_search(query: str, cfg: dict) -> str:
+    """Search or read the user's Gmail - read-only."""
+    settings = cfg["tools"]["gmail_search"]
+    prompt = f"{query} {_ONE_SHOT_INSTRUCTION}"
+    return _run_headless_claude(
+        "Gmail search", prompt, settings["allowed_tools"], settings["timeout_seconds"], settings["cli"]
+    )
+
+
+GMAIL_SEARCH_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "gmail_search",
+        "description": (
+            "Search or read the user's Gmail - find emails matching a query, "
+            "or summarize/read a specific email. Read-only: never sends, "
+            "deletes, or modifies anything."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "What to find or read, e.g. \"emails from Sarah this "
+                        "week\" or \"summarize the latest email about the "
+                        "invoice\""
+                    ),
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+# --- Notion connector tool -------------------------------------------------
+
+
+# Note the naming shape differs from the Google connectors above: the Notion
+# MCP tools are "mcp__claude_ai_Notion__notion-search" - underscores up to the
+# server name, then HYPHENS inside the tool name, and the tool name repeats
+# the "notion-" prefix. Guessing "..._search" or "...__search" by analogy with
+# Gmail/Calendar would silently fail with a no-permission error, which is the
+# same failure mode docs/BUGS.md warns about for guessed MCP names.
+def notion_search(query: str, cfg: dict) -> str:
+    """Search and read the user's Notion workspace - read-only."""
+    settings = cfg["tools"]["notion_search"]
+    prompt = f"{query} {_ONE_SHOT_INSTRUCTION}"
+    return _run_headless_claude(
+        "Notion search", prompt, settings["allowed_tools"], settings["timeout_seconds"], settings["cli"]
+    )
+
+
+NOTION_SEARCH_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "notion_search",
+        "description": (
+            # Deliberately lists several phrasings rather than one. drive_search
+            # was dropped in Phase 4 because qwen2.5 wouldn't fire it for "what
+            # is the most recent file in my drive" even though "search my drive
+            # for X" worked - naming the shapes a request actually arrives in
+            # is the fix that worked for open_app. Notion is used daily here,
+            # so it's worth the wording investment Drive wasn't.
+            "Search and read the user's Notion workspace. Use this for "
+            "anything in their notes, docs, or project pages: finding a page "
+            "by name or topic, reading what a specific page says, listing "
+            "recently edited pages, or looking something up in a Notion "
+            "database. Use it whenever the user says \"Notion\", or asks "
+            "about their notes, docs, roadmap, or workspace. Read-only: "
+            "never creates, edits, or deletes anything."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "What to find or read, e.g. \"find my project "
+                        "roadmap page\", \"what does my meeting notes page "
+                        "say about the deadline\", or \"what did I edit in "
+                        "Notion recently\""
+                    ),
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
 def build_tool_schemas(cfg: dict) -> list[dict]:
     """Every tool schema, ready to pass to Ollama's `tools` parameter."""
     return [
         GET_CURRENT_TIME_SCHEMA,
         SEARCH_FILES_SCHEMA,
+        OPEN_FILE_SCHEMA,
+        DELETE_FILE_SCHEMA,
+        RENAME_FILE_SCHEMA,
+        MOVE_FILE_SCHEMA,
         build_open_app_schema(cfg),
         WEB_SEARCH_SCHEMA,
+        CALENDAR_EVENTS_SCHEMA,
+        CREATE_CALENDAR_EVENT_SCHEMA,
+        DELETE_CALENDAR_EVENT_SCHEMA,
+        GMAIL_SEARCH_SCHEMA,
+        NOTION_SEARCH_SCHEMA,
     ]

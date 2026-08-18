@@ -8,7 +8,9 @@ so the model's final reply can actually reference what the tool returned
 (e.g. phrase the current time as a sentence, not just print "14:32").
 """
 
+import json
 import logging
+import re
 
 import ollama
 
@@ -79,6 +81,18 @@ _SYSTEM_PROMPT = (
     # history. So the first app of a session opened and every one after it was
     # a fabrication - reported by Tyson, who spotted the pattern before this
     # was reproduced. See docs/BUGS.md.
+    # Added after "open Notion" (and earlier "open Discord") got answered
+    # directly - "Notion is not installed on your computer" / "I don't have
+    # the ability to open applications" - with no open_app call in the log at
+    # all, despite both being valid allowlist entries. Root cause was never
+    # pinned down (docs/BUGS.md) after 21 attempts failed to reproduce it, so
+    # this is the scoped next step from that writeup, not a confirmed fix -
+    # recheck the console log for a `Tool call: open_app(...)` line next time
+    # this happens to see whether it still recurs.
+    "CRITICAL: for ANY request to open an application, you MUST call "
+    "open_app. NEVER state that an app is, or is not, installed on this "
+    "computer without calling open_app first - you do not know what is "
+    "installed until the tool tells you. "
     "CRITICAL: a request to DO something - open an app, create, delete, move, "
     "or rename anything - is ALWAYS a brand-new action, never a repeat of an "
     "earlier one. You MUST call the tool again, even if you opened the same "
@@ -103,6 +117,51 @@ _SYSTEM_PROMPT = (
 # it got exactly one shot at tools and then had to answer. The cap exists
 # because nothing stops a model from asking for the same search forever.
 MAX_TOOL_ROUNDS = 5
+
+
+# Ollama is supposed to put a tool call in the structured `tool_calls` field,
+# but qwen2.5:7b-instruct has been observed writing it as plain text in
+# `content` instead - e.g. `Open_app {"name": "echotype"}` - asking Dawna to
+# open echotype live. The loop only checked the structured field, so that
+# text came back as a real final answer: echotype never actually opened, AND
+# the fabricated "answer" got stored in ConversationMemory. That second part
+# mattered more than it looks - it silently defeated the ACTION_TOOLS memory
+# guard in main.py (added for the "only the first app opens" bug, see
+# docs/BUGS.md), because that guard only fires via the on_tool callback below,
+# which never runs when `calls` is empty. The very next (rephrased) request
+# then hit the separate, already-documented "plain rephrase" gap where the
+# model treats a plausible-looking prior answer as proof the action is done.
+# Recognising this text shape and running it as a real call fixes both at
+# once, through the existing machinery: a genuine tool result lands in
+# `calls`, on_tool fires, and ACTION_TOOLS keeps it out of memory like any
+# other action tool call.
+#
+# Requires the WHOLE trimmed content to match name + a JSON object - a normal
+# spoken answer is not also going to end in raw JSON, so this should not
+# misfire on legitimate prose. Only confirmed against the one live case that
+# surfaced it, not measured across many trials - treat this as a mitigation
+# for a known failure shape, not a proven fix, same as the other
+# tool-calling non-determinism workarounds in this file.
+_PSEUDO_TOOL_CALL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(\{.*\})$", re.DOTALL)
+
+
+def _parse_pseudo_tool_call(content: str, known_tool_names: set) -> dict | None:
+    """Turn a text-shaped fake tool call into the same {"function": {"name",
+    "arguments"}} shape a real `tool_calls` entry uses, or None if `content`
+    isn't unambiguously this pattern."""
+    match = _PSEUDO_TOOL_CALL_RE.match(content.strip())
+    if not match:
+        return None
+    name = match.group(1).lower()
+    if name not in known_tool_names:
+        return None
+    try:
+        args = json.loads(match.group(2))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(args, dict):
+        return None
+    return {"function": {"name": name, "arguments": args}}
 
 
 def _content_of(response) -> str:
@@ -203,11 +262,29 @@ def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None) -> str:
         messages.extend(history)
     messages.append({"role": "user", "content": text})
 
+    known_tool_names = {schema["function"]["name"] for schema in schemas}
+
     for _round in range(MAX_TOOL_ROUNDS):
-        response = client.chat(model=model, messages=messages, tools=schemas)
+        # think=False: qwen3 (and other hybrid-reasoning models) default to
+        # emitting a long chain-of-thought block before every reply, which
+        # measured 10-20x slower than answering directly (BUGS.md) for no
+        # accuracy gain we could detect on this model's tool-call decisions -
+        # unacceptable for a "processing" blip meant to feel like ~1-2s.
+        # Harmless no-op on models without a thinking mode (e.g. qwen2.5),
+        # confirmed live rather than assumed.
+        response = client.chat(model=model, messages=messages, tools=schemas, think=False)
         calls = response["message"].get("tool_calls")
         if not calls:
-            return _content_of(response)
+            pseudo_call = _parse_pseudo_tool_call(
+                response["message"].get("content") or "", known_tool_names
+            )
+            if pseudo_call is None:
+                return _content_of(response)
+            log.warning(
+                "Model wrote a tool call as text instead of a real one; "
+                "running it anyway: %s", pseudo_call
+            )
+            calls = [pseudo_call]
 
         # The model's own tool-call message must go back into the conversation
         # before the tool results, or Ollama has no record of what was asked for.
@@ -261,4 +338,4 @@ def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None) -> str:
     # version did unconditionally, kept here as the loop's backstop so this
     # function always returns something speakable.
     log.warning("Hit MAX_TOOL_ROUNDS (%s) - forcing a final answer", MAX_TOOL_ROUNDS)
-    return _content_of(client.chat(model=model, messages=messages))
+    return _content_of(client.chat(model=model, messages=messages, think=False))

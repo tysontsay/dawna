@@ -22,9 +22,9 @@
     "dictate": "right ctrl"
   },
   "llm": {
-    "model": "qwen2.5:7b-instruct",
+    "model": "qwen3:8b",
     "ollama_url": "http://127.0.0.1:11434",
-    "_comment": "qwen2.5:7b-instruct reports tool-calling support ('capabilities': ['completion', 'tools'] via /api/tags). Confirmed pulled and reachable as of the Phase 0 check."
+    "_comment": "Upgraded from qwen2.5:7b-instruct on 2026-08-17 - qwen2.5 was really only ever chosen because it's what echo-type's simpler dictation cleanup used; Dawna's tool-calling needs more. qwen3:8b markets improved agent/tool-calling and it measurably fixed a live misrouting bug (see docs/BUGS.md): asked to fetch a memory-vault note via a roadmap+read_note pattern, qwen2.5 called notion_search instead; qwen3:8b called read_note correctly at comparable latency. Requires think=False on every ollama.chat() call (llm.py) - qwen3 defaults to a chain-of-thought 'thinking' mode that measured 10-20x slower with no detected accuracy gain on tool selection. Same VRAM class as before (5.2GB vs 4.7GB)."
   },
   "memory": {
     "max_turns": 12,

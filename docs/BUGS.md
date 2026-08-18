@@ -11,6 +11,98 @@ Newest first.
 
 ---
 
+## qwen3:8b's default "thinking" mode made every call 10-20x slower (model upgrade)
+
+**Context:** Upgraded the local model from `qwen2.5:7b-instruct` to `qwen3:8b`
+on 2026-08-17, expecting better tool-call reliability from Qwen3's marketed
+"agent capabilities" - not chasing raw quality for its own sake. Before
+switching, the exact live failure this was meant to fix was reproduced: given
+a prototype "vault roadmap + `read_note` tool" retrieval pattern, `qwen2.5`
+called `notion_search` instead of `read_note` - the same tool-misrouting class
+as the `open_app` and `drive_search` history below. This entry is about a
+second, unrelated problem found while testing the swap, not that one.
+
+**Symptom:** Same prompt, same tools, `qwen3:8b` vs `qwen2.5:7b-instruct` via
+direct `/api/chat` timing: a plain no-tool question went from 0.46s to
+**10.01s**, and the two-round roadmap+fetch test went from 2.19s to **18.88s**.
+Output token counts told the story - 18-55 tokens from `qwen2.5` on short
+answers vs. 261-594 tokens from `qwen3` on the *identical* prompts.
+
+**Root cause:** Qwen3 is a hybrid reasoning model - by default it emits a
+`thinking` block (visible in the response as `message.thinking`) before every
+reply, effectively always "thinking out loud" first. Decode is the slow,
+sequential step (measured ~60-70 tok/s on this rig regardless of model), so
+a few hundred extra output tokens of reasoning is several extra seconds on
+every single call - fatal for a "processing" state meant to feel like ~1-2s.
+
+**Fix:** Ollama's `/api/chat` (and the `ollama` Python client) accept a
+top-level `think` parameter - confirmed via `inspect.signature` on the
+installed client before relying on it, not assumed. `llm.py`'s two
+`client.chat()` call sites now pass `think=False` unconditionally. Confirmed
+harmless on `qwen2.5:7b-instruct` too (no `think` support, no error, ignored)
+so this doesn't create a footgun if the model config changes again later.
+
+**Verified:** with `think=False`, the same roadmap+`read_note` test that
+originally motivated the swap now (a) correctly calls `read_note`, not
+`notion_search`, and (b) runs in 2.59s total - close to `qwen2.5`'s 2.19s,
+not the 18.88s thinking-mode number. `scripts/check_tool_calling.py` and a
+direct `llm.run()` call (`get_current_time`, `open_app`) both still correct
+through the real dispatch path post-swap. **Not yet re-verified live** by
+voice through the actual hotkey/UI path, and the tool-misrouting fix is only
+confirmed on the one prototype case that surfaced it originally, not measured
+across many trials - same standing caveat as every other tool-calling finding
+in this file.
+
+---
+
+## `open_app` wrote its own tool call as text instead of making one (Phase 5)
+
+**Symptom:** Reported by Tyson: asked to "open EchoType," Dawna's console showed
+`assistant: Open_app {"name": "echotype"}` — nothing opened. A rephrase 18
+seconds later ("Open Echo type") got `"Echo Type is opening now."` with no
+tool-call attempt at all, and nothing opened then either.
+
+**Investigation:** No `Tool call: open_app(...)` line appeared for either
+attempt (that's logged unconditionally by `llm.py` whenever a real call
+happens), and there was no second `POST /api/chat` — proof neither attempt
+ever reached `tools.open_app()`. The first response put what was clearly an
+*intended* tool call inside `message.content` as plain text rather than
+Ollama's structured `tool_calls` field, which `llm.py`'s loop had never
+handled — `if not calls: return _content_of(response)` took the text as a
+real, final answer.
+
+That fabricated "answer" then went straight into `ConversationMemory`, because
+the `tools.ACTION_TOOLS` memory guard added for the ["only the first app
+opens"](#only-the-first-app-of-a-session-actually-opened-phase-5) bug below it
+in this file only fires via the `on_tool` callback — which never runs when
+`calls` is empty. So the second, rephrased request hit that already-documented
+bug's sibling: the model treated the plausible-looking fake prior answer as
+proof the action was already done, and didn't even attempt a call.
+
+**Root cause:** one new failure shape (a text-shaped pseudo tool call slipping
+past the `tool_calls` check entirely) that also happened to defeat an existing
+fix by never triggering it in the first place.
+
+**Fix:** `llm.py` now recognises the pattern (`_parse_pseudo_tool_call` —
+whole trimmed content matches `<known tool name> {<json args>}`) and runs it
+through the normal dispatch path instead of returning it as text. This alone
+also closes the memory-poisoning half: a genuine tool result now lands in
+`calls`, `on_tool` fires, and the existing `ACTION_TOOLS` guard in `main.py`
+keeps the turn out of memory exactly as it does for any other action tool —
+no changes needed there.
+
+**Verified:** the parser against the exact text from the live log plus several
+negative cases (normal prose, unknown tool names, malformed JSON) — all
+correct. Existing `check_confirm_queue.py`, `check_memory.py`, and
+`check_tool_calling.py` (against the real local model) all still pass.
+**Not yet re-verified live** — only confirmed against the one real case that
+surfaced it, not measured across many trials like the sibling bug above it.
+Same standing lesson as everywhere else in this file: treat this as a
+mitigation for a known failure shape, not a proof it can't recur in some other
+form.
+
+---
+
 ## Only the first app of a session actually opened (Phase 5)
 
 **Symptom:** Reported by Tyson, who diagnosed the pattern before it was
@@ -302,6 +394,16 @@ first. If this recurs, the next things to try are (a) adding an explicit
 state whether an app is or isn't installed without calling it" line to
 `_SYSTEM_PROMPT`, same shape as the fix below, and (b) checking whether it
 correlates with any particular phrasing, app name, or session length.
+
+**Recurred 2026-08-17:** "open notion" live — same shape, "doesn't have the
+ability to open applications." Applied step (a) above: a new `CRITICAL` line
+in `_SYSTEM_PROMPT` (`llm.py`) telling the model it must call `open_app` for
+any open-an-app request and must never assert install status without calling
+it. **Not yet verified live** — still could not reproduce the failure
+on-demand to test against, so treat this as the scoped next step, not a
+confirmed fix. Watch the console log for a `Tool call: open_app(...)` line
+next time an "open X" request is made; if it's still missing, the prompt
+change didn't address the root cause and (b) (correlation check) is next.
 
 ---
 

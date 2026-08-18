@@ -43,7 +43,7 @@ I'm a junior developer building this to learn agentic tool-calling patterns, not
 | Layer | Tool | Notes |
 |---|---|---|
 | STT (speech-to-text) | faster-whisper (`small`, float16, GPU) | Ported from the `echo-type` Wispr Flow clone project (`C:\GitHub\echo-type`) |
-| LLM + tool-calling | Ollama, model: `qwen2.5:7b-instruct` | Confirmed working locally, tool-calling verified |
+| LLM + tool-calling | Ollama, model: `qwen3:8b` | Upgraded from `qwen2.5:7b-instruct` on 2026-08-17 for better tool-call reliability (see docs/BUGS.md). Requires `think=False` on every `ollama.chat()` call — qwen3's default "thinking" mode measured 10-20x slower for no detected accuracy gain. |
 | Overlay UI | PySide6 (Qt) | Frameless never-takes-focus card. Was tkinter first; swapped because tkinter can't do rounded corners, shadows, or decent text rendering — see docs/BUGS.md |
 | Language | Python | |
 

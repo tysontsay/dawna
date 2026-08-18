@@ -21,11 +21,15 @@ from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QPushButton, QTextEdit, QVBoxLayout, QWidget,
 )
 
-CHASSIS = "#1E1B17"
-CHASSIS_HI = "#262119"
-CHASSIS_EDGE = "#3A342C"
-BONE = "#EFE9DE"
-BONE_2 = "#A79E92"
+# Duplicated from theme.py rather than imported - this file runs as a
+# standalone subprocess (see the module docstring) and stays self-contained.
+# Keep these in sync with theme.CHASSIS / CHASSIS_HI / CHASSIS_EDGE / BONE /
+# BONE_2 by hand if that palette changes again.
+CHASSIS = "#110C18"
+CHASSIS_HI = "#17101F"
+CHASSIS_EDGE = "#3C3642"
+BONE = "#EDE6F3"
+BONE_2 = "#9D96A4"
 
 STYLE = f"""
 QWidget {{ background-color: {CHASSIS}; }}
@@ -61,7 +65,7 @@ def main() -> None:
     app.setStyleSheet(STYLE)
 
     win = QWidget()
-    win.setWindowTitle("Assistant response")
+    win.setWindowTitle("Dawna response")
     win.resize(560, 400)
 
     layout = QVBoxLayout(win)

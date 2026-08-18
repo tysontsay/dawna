@@ -1,4 +1,4 @@
-# Local Voice Assistant with Tool-Calling — Project Roadmap
+# Dawna (Digital Assistant for Web and Native Applications) — Project Roadmap
 
 **Goal:** Extend your Wispr Flow clone into a voice assistant that doesn't just transcribe — it understands intent and *acts* (opens apps, runs local scripts, hits APIs, searches files) using an Ollama model with function-calling.
 

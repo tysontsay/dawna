@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from assistant import gpu, llm, memory, voice_confirm  # noqa: E402
+from assistant import gpu, llm, memory, tools, voice_confirm  # noqa: E402
 from assistant.audio import Recorder  # noqa: E402
 from assistant.config import load_config  # noqa: E402
 from assistant.hotkeys import HotkeyManager  # noqa: E402
@@ -68,13 +68,21 @@ def _acquire_single_instance() -> bool:
     """
     global _instance_mutex
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _instance_mutex = kernel32.CreateMutexW(None, False, "LocalVoiceAssistant_SingleInstance")
+    _instance_mutex = kernel32.CreateMutexW(None, False, "Dawna_SingleInstance")
     ERROR_ALREADY_EXISTS = 183
     return ctypes.get_last_error() != ERROR_ALREADY_EXISTS
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
+    # print() to a redirected/piped stdout is fully block-buffered, not
+    # line-buffered - the transcribed text and final answer (both printed,
+    # not logged) can sit in that buffer and vanish if the process is ever
+    # killed rather than exited cleanly. Found live: a redirected debug run
+    # was force-killed and every print() line was gone, leaving only the
+    # logging module's output (which flushes per record) to reconstruct what
+    # happened. Forcing line buffering costs nothing in a normal console.
+    sys.stdout.reconfigure(line_buffering=True)
 
     if not _acquire_single_instance():
         log.warning("Another instance of this assistant is already running -- exiting")
@@ -207,14 +215,34 @@ def _handle_utterance(
             ui.post(ui.overlay.hide_overlay)
             return
         print(f"> {text}")
+        ui.post(ui.overlay.show_transcript, text)
+
+        tools_used: list[str] = []
 
         def on_tool(name: str) -> None:
+            tools_used.append(name)
             activity = _TOOL_ACTIVITY.get(name, "Working on it")
             ui.post(ui.overlay.show_working, activity)
 
         history = conversation.as_messages()
         answer = llm.run(text, cfg, confirm=ui.confirm, on_tool=on_tool, history=history)
-        conversation.add_turn(text, answer)
+
+        # An exchange that DID something never enters conversation memory.
+        # "I've opened Claude for you" is true only at the moment it's said,
+        # and replaying it later taught the model that opening was already
+        # handled: with one such turn in history it stopped calling open_app
+        # entirely (0/6) and just asserted success - so the first app of a
+        # session opened and every one after it was a fabrication. A stronger
+        # system prompt only recovered 2/6, so this is enforced here instead.
+        # Informational turns are still kept, which is what makes a follow-up
+        # like "what about tomorrow" work. See docs/BUGS.md.
+        if set(tools_used) & tools.ACTION_TOOLS:
+            log.info(
+                "Not remembering this turn: used action tool(s) %s",
+                sorted(set(tools_used) & tools.ACTION_TOOLS),
+            )
+        else:
+            conversation.add_turn(text, answer)
         print(f"assistant: {answer}")
         ui.post(ui.overlay.show_response, answer)
     except Exception:

@@ -1,4 +1,4 @@
-# CLAUDE.md — Local Voice Assistant with Tool-Calling
+# CLAUDE.md — Dawna (Digital Assistant for Web and Native Applications)
 
 This file gives Claude Code context on this project. Read this before making changes.
 
@@ -19,6 +19,10 @@ Everything runs locally — no cloud APIs for the core loop. This is a learning 
 ## Communication Style
 
 - Begin every response to me with "Hi Tyson" — no exceptions.
+- Never add a `Co-Authored-By: Claude ...` trailer to commit messages on this project.
+  GitHub reads that trailer and lists Claude as a co-author on the repo, which showed up
+  publicly next to Tyson's name — removed on 2026-08-19 by rewriting and force-pushing
+  history to strip it from every commit. This is Tyson's project alone.
 
 ## Developer Context
 
@@ -51,7 +55,7 @@ There is deliberately no TTS row and no wake-word row — see "Explicitly not do
   layout, data flow, threading model, "where to change what." **Keep it up to date**: any
   change that adds, removes, renames, or rewires a module should update this file in the
   same change, not as a follow-up.
-- [docs/local-voice-assistant-roadmap.md](docs/local-voice-assistant-roadmap.md) is the original
+- [docs/dawna-roadmap.md](docs/dawna-roadmap.md) is the original
   phase-by-phase plan and time estimates. The checklist below is the current status; that file
   is the planning detail behind it.
 - [docs/BUGS.md](docs/BUGS.md) has the full story behind every bug referenced below — symptom,
@@ -90,6 +94,7 @@ This project is being built incrementally. **Do not jump ahead to a later phase'
   - **Three bugs found by Tyson using it, all fixed:** the model denying its own tool results (root cause: `llm.py` had no system prompt at all — never really a UI bug), no loading state after clicking Confirm (panel sat frozen for 30-60s), and two mic glyphs rendering at once because the window wasn't shrinking when a panel hid, leaving stale pixels under a translucent background. All three in docs/BUGS.md.
   - **`processing` and `working` are separate states**, at Tyson's request: `processing` is the ~1-2s transcribe-and-decide blip; `working` means a tool is actually running (30-60s for connector tools) and names what it's doing. `llm.run()` gained an `on_tool` callback for this.
   - **Sized down** after first real use — it takes noticeably less screen now (confirm state went 511×261 → 409×207) with the same visual quality.
+  - **Recolored to "Amethyst" on 2026-08-17**, at Tyson's request, from a second design mockup. Same layout — colors only. `theme.py`'s chassis/text ramp is now derived from the mockup's two anchor swatches via `theme.mix()` rather than hand-picked, so the brightness ordering (button < card body < border, text > label > meta) carries over unchanged; `LAMP_GATE` (confirm/sodium) was kept from the old palette since the mockup has no confirm-state swatch to source one from; `LAMP_ERR` is new — error previously just reused the recording color, and the new palette gives it its own. The mockup's "bar tip" swatch (a lighter violet, apparently meant for a base→tip gradient on the waveform bars) went unused — declined for this pass, current bars still taper by alpha, not hue. Not yet re-verified live; the "Verified" line above predates this and needs redoing against the new colors.
   - **Verified:** every state screenshotted and reviewed; confirm round-trip (worker thread blocking on `threading.Event()` while `app.exec()` runs on the main thread) correct for Confirm → `True`, Cancel → `False`, and an unanswered confirm → `False` on timeout; the post-confirm loading state; open-in-window spawning the subprocess and dismissing the card; the response window subprocess; `main.py` starting cleanly with GPU pinned and hotkey registered.
   - **Not yet verified:** that the window never steals focus from whatever app was focused before the hotkey, and the full voice→transcribe→tool→overlay path with real speech. Needs Tyson to test live.
 - [ ] **Phase 5 — Polish & memory.** Config-driven tool registration, packaging as a
@@ -185,10 +190,11 @@ without asking first.
 ## Code Conventions
 
 - One tool = one function, with a matching JSON schema block (name, description, parameters) kept next to its function definition, not in a separate file, so they can't drift out of sync.
+- **A tool description says what the tool DOES — never how to word an answer.** Descriptions are always-on context, shared by *every* request, so a phrasing instruction in one leaks into unrelated answers. This caused a real bug: asked to delete a *calendar* event, the assistant said it had moved it to the *file* review folder (docs/BUGS.md). Response shaping goes in `llm.py`'s `_SYSTEM_PROMPT`; what actually happened goes in the tool's **return value**, the only channel that appears exclusively when that tool really ran.
 - Keep the STT, LLM/tool-loop, and UI layers in separate modules so each can be tested independently. `tools.py` never imports anything UI-related — a write tool takes an injected `confirm` callable instead, so it stays testable without a GUI (see `create_calendar_event`).
 - Use type hints on all tool functions — this also makes it easier to keep the JSON schema and the actual function signature in sync.
 
 ## Repository
 
-- Repo name: `local-voice-assistant`
+- Repo name: `dawna`
 - Full project roadmap with detailed phase breakdown lives in Notion (linked in README).

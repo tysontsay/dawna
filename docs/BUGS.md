@@ -11,6 +11,165 @@ Newest first.
 
 ---
 
+## Only the first app of a session actually opened (Phase 5)
+
+**Symptom:** Reported by Tyson, who diagnosed the pattern before it was
+reproduced: *"It opens the first time... every time afterwards it says 'I
+opened it for you', but it doesn't actually open."* The assistant sounded
+correct every time and was lying after the first one.
+
+**Why it took three tries to find.** The live log showed five consecutive
+utterances with **one** `POST /api/chat` and **no** `Tool call:` line — the
+model answering directly instead of calling `open_app`. Two hypotheses were
+tested and both were wrong:
+
+| Hypothesis | Test | Result |
+|---|---|---|
+| Conversation history poisons it | 8 trials with fabricated *calendar* history | 8/8 correct — wrong |
+| It's a phrasing/transcription issue | 5 phrasings × 5 trials | 25/25 correct — wrong |
+
+The missing ingredient was that the replayed history had to contain a prior
+**`open_app`** turn, not just any history. Tyson's report supplied it. With
+that, it reproduced 100% first try:
+
+| History | Called `open_app`? |
+|---|---|
+| None (fresh session) | **6/6 correct** |
+| One prior `open_app` exchange | **0/6** — *"I've opened Spotify for you."* |
+| Two prior `open_app` exchanges | **0/6** |
+| Prior open of the *same* app | **0/6** — *"I'm opening Spotify again for you."* |
+
+**Root cause:** Phase 5's `ConversationMemory` replays past `(user, assistant)`
+turns as context. Once *"I've opened Claude for you"* was in that history, the
+model treated it as evidence that opening had already been handled, stopped
+calling the tool, and asserted success from the pattern of the earlier turn.
+One such turn was enough, and it persisted for the rest of the session — hence
+"the first one works, nothing after it does".
+
+`_SYSTEM_PROMPT` already had a `CRITICAL` clause meant to prevent exactly this,
+and it failed for an instructive reason: it was written entirely about
+**questions** ("you MUST call that tool again to get a fresh answer"). "Open
+Spotify" is a *command*, not a question, so the rule read as not applying.
+Ollama took the omission literally.
+
+**Fix, in two parts — and the prompt half was not enough.** Extending
+`_SYSTEM_PROMPT` to cover *actions* ("a request to DO something is ALWAYS a
+brand-new action... NEVER say you have opened, created, deleted, moved or
+renamed anything unless a tool result in THIS exchange says so") only moved
+scenario B from 0/6 to **2/6**, and left the two-prior-opens case at 0/6. Not
+remotely good enough for a bug whose symptom is the assistant lying about what
+it did.
+
+So the guarantee went into code: **an exchange that used an action tool is
+never stored in conversation memory.** New `tools.ACTION_TOOLS`, checked in
+`main.py` through the existing `on_tool` callback. The prompt clause is kept as
+cheap reinforcement, not as the mechanism.
+
+The line is *not* "dangerous vs. safe" — it's **does replaying this later state
+something false?**
+- *"You have a meeting at 3pm"* stays true, and is exactly the context that
+  makes a follow-up like "what about tomorrow" work. **Kept.**
+- *"I've opened Claude for you"* was true for one instant and is a lie
+  afterwards. **Dropped.**
+
+**Verified:** action turns excluded and informational turns preserved across a
+simulated 4-turn session, then **8/8** correct `open_app` calls on a third app
+request of a session with history built by the new rule. Restarted live.
+
+**Cost:** "open that again" no longer resolves against history, since the open
+turn isn't stored. Accepted deliberately — a working follow-up is not worth an
+assistant that misreports its own actions.
+
+**Lessons that generalize:**
+1. **The third bug this session from an instruction sitting in the wrong
+   layer.** Prompt text pressures the model; only code binds it. Same
+   conclusion as the `open_app` allowlist — when a guarantee matters, a
+   measurement like "2/6" is the signal to stop writing prose and change the
+   structure.
+2. **A rule written about one grammatical form doesn't cover the others.** The
+   clause said "question" and the model excluded commands. State the category
+   you mean.
+3. **Conversation memory is not free.** Replaying an answer re-asserts it. Any
+   turn whose truth was momentary becomes a lie when replayed, so memory needs
+   a policy about *what* it remembers, not just how much.
+4. **The user's report beat two systematic reproductions.** Both hypotheses
+   were plausible and both were disproven by trials; the actual condition came
+   from someone noticing "the first one works". Repeated trials prove a
+   hypothesis wrong efficiently — they don't generate the right one.
+
+---
+
+## A tool DESCRIPTION leaked into unrelated answers (Phase 5)
+
+**Symptom:** Asked out loud to delete something from the **calendar**, the
+assistant replied that it had sent it to the **review folder in the user's
+files**. Two different subsystems in one sentence.
+
+**Investigation:** First established what actually happened on the machine,
+before theorising about why:
+
+| Check | Result |
+|---|---|
+| Does `C:\Users\tyson\Assistant Review` exist? | **No** — and `delete_file` only creates it *after* the confirm gate passes, so no file was ever moved |
+| Is the calendar changed? | **No** — all 12 events intact, both "Chris" duplicates still present |
+
+So **nothing happened at all**: no file moved, no event deleted. The answer
+was pure fabrication. Then reproduced through the real `llm.run()` loop with
+every confirmation declined (so neither tool could do anything), 5 trials per
+phrasing:
+
+| Phrasing | Tool actually called | Leak |
+|---|---|---|
+| "delete my hangout with Chris event from my calendar" | `delete_calendar_event` 5/5 | 0/5 |
+| "delete the hanging out with Chris event on Saturday" | `delete_calendar_event` 5/5 | **1/5** — *"The event was not deleted - you can **review** it later if needed."* |
+| "remove my chiro appointment from my calendar" | `delete_calendar_event` 5/5 | 0/5 |
+
+**Root cause: a response-shaping instruction placed in a tool description.**
+Tool *selection* was never wrong — 15/15 correctly chose
+`delete_calendar_event`, and no file tool was ever invoked, which is why
+nothing happened on disk. The contamination was entirely in the final
+summarising call. `DELETE_FILE_SCHEMA`'s description ended with:
+
+> *"Tell the user it was moved for review, not deleted."*
+
+**Tool descriptions are in the model's context for every request, not only
+ones that call that tool.** So on a calendar deletion the model was still
+reading an instruction telling it how to word a reply about a file — and its
+wording ("moved for review, not deleted") is almost exactly what came out.
+
+**Fix:** two parts.
+1. Removed the phrasing instruction from the description, which now only
+   describes what the tool *does*. Nothing was lost: `delete_file`'s own
+   return value already tells the user the file wasn't destroyed, and a
+   return value is only ever seen when the tool actually ran.
+2. Added a backstop to `_SYSTEM_PROMPT`: *"Describe ONLY what the tool result
+   you actually received says. Never mention an action, a destination, or a
+   folder that the tool result itself does not mention, and never describe an
+   action you did not get a tool result for."*
+
+**Verified:** 0 leaks in **27 post-fix trials** (15 across all three
+phrasings, plus 12 more on the one that leaked), tool selection still correct
+in every one. Against a ~1-in-5 baseline that's decent but not proof — the
+standing lesson about non-determinism applies.
+
+**Not reproduced:** the *confirmed* path. The user's symptom was a positive
+claim ("it sent it to the review folder"), whereas every reproduction ran
+with confirmations declined, giving the milder "you can review it later".
+Testing the confirmed path means really deleting a real event. The mechanism
+is the same either way, but the exact live symptom hasn't been re-tested.
+
+**Lesson that generalizes, and it is a big one:** a tool description is
+*always-on context*, shared by every request. It must describe what the tool
+does and nothing else. Anything shaping how the model *talks to the user*
+belongs in `_SYSTEM_PROMPT`; anything reporting what happened belongs in the
+tool's **return value**, which is the only channel that appears exclusively
+when that tool actually ran. This is a different failure from the `open_app`
+substitution bug (wrong tool chosen) — here the right tool was chosen every
+time and the *answer* was still wrong, so "did it call the right tool?" is
+not sufficient to conclude an answer is trustworthy.
+
+---
+
 ## Conversation memory made the model stop re-checking, even when challenged (Phase 5)
 
 **Symptom:** Live, via the real hotkey/voice path: asked "what's on my
@@ -499,7 +658,7 @@ transcriptions and concurrent `web_search` calls competing for CPU/network.
 Almost certainly why a search "took extremely long" once.
 
 **Fix:** Ported `echo-type`'s `_acquire_single_instance()` pattern: a named
-Windows mutex (`LocalVoiceAssistant_SingleInstance`) checked at startup via
+Windows mutex (`Dawna_SingleInstance`) checked at startup via
 `kernel32.CreateMutexW`. A second launch sees `ERROR_ALREADY_EXISTS`, logs a
 warning, and exits before touching the GPU, mic, or hotkey hook. Verified: ran
 two processes back-to-back, first got `already_running: False`, second got

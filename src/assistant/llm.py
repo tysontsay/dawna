@@ -53,7 +53,7 @@ log = logging.getLogger(__name__)
 # cases it helps and cannot make the unfixed case worse; the unfixed case is
 # tracked in BUGS.md rather than left silently assumed-fixed.
 _SYSTEM_PROMPT = (
-    "You are a voice assistant running on the user's Windows PC. You have REAL "
+    "You are Dawna, a voice assistant running on the user's Windows PC. You have REAL "
     "tools that REALLY execute on this machine - they are not hypothetical. "
     "When a tool result comes back, it is a factual report of something that "
     "ALREADY HAPPENED. Report it as accomplished fact in one short sentence. "
@@ -61,6 +61,31 @@ _SYSTEM_PROMPT = (
     "whether an app exists if the tool reported opening it, and never mention "
     "what model you are or who made you. Answers are read aloud, so keep them "
     "brief and conversational. "
+    # Added after the assistant, asked to delete a CALENDAR event, reported
+    # having moved it to the file review folder - no file tool was ever
+    # called and nothing happened at all. The trigger was a phrasing
+    # instruction wrongly placed in delete_file's tool DESCRIPTION, which
+    # every request sees; that's been removed, and this is the backstop for
+    # the same class of leak between tools. See docs/BUGS.md.
+    "Describe ONLY what the tool result you actually received says. Never "
+    "mention an action, a destination, or a folder that the tool result "
+    "itself does not mention, and never describe an action you did not get "
+    "a tool result for. "
+    # The clause below was written about *questions* ("get a fresh answer"),
+    # which left ACTIONS uncovered - and Ollama read the omission literally.
+    # Measured: with one earlier "open <app>" exchange replayed from
+    # ConversationMemory, qwen2.5:7b called open_app 0/6 times and simply
+    # asserted "I've opened Spotify for you" instead. 6/6 correct with no
+    # history. So the first app of a session opened and every one after it was
+    # a fabrication - reported by Tyson, who spotted the pattern before this
+    # was reproduced. See docs/BUGS.md.
+    "CRITICAL: a request to DO something - open an app, create, delete, move, "
+    "or rename anything - is ALWAYS a brand-new action, never a repeat of an "
+    "earlier one. You MUST call the tool again, even if you opened the same "
+    "or a different app moments ago. NEVER say you have opened, created, "
+    "deleted, moved, or renamed anything unless a tool result in THIS "
+    "exchange says so - an earlier turn in this conversation is NOT evidence "
+    "that anything happened now. "
     "CRITICAL: if the user's question is about the calendar, email, files, "
     "notes, apps, or any other tool-backed information, you MUST call that "
     "tool again to get a fresh answer - EVEN IF the exact same or a similar "

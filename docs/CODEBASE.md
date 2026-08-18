@@ -4,14 +4,14 @@ Where everything lives, and how one dictation flows through the code. This file 
 meant to stay in sync with the code — whenever a phase adds/removes/renames a
 module, this file gets updated in the same change.
 
-> Looking for what phase we're on? That's [local-voice-assistant-roadmap.md](local-voice-assistant-roadmap.md)
+> Looking for what phase we're on? That's [dawna-roadmap.md](dawna-roadmap.md)
 > and the phase checklist in [CLAUDE.md](../CLAUDE.md). Looking for a specific bug's full story?
 > That's [BUGS.md](BUGS.md). This file is only the map of the code as it exists today.
 
 ## Directory layout
 
 ```
-local-voice-assistant/
+dawna/
 ├── main.py                     # Entry point. Acquires a named-mutex single-instance
 │                                # lock, loads config, pins the GPU, constructs the
 │                                # Tk root + overlay, wires hotkey → recorder →
@@ -28,7 +28,7 @@ local-voice-assistant/
 ├── docs/
 │   ├── CODEBASE.md             # This file.
 │   ├── BUGS.md                 # Full story behind every bug found and fixed.
-│   └── local-voice-assistant-roadmap.md  # Original phase-by-phase plan and estimates.
+│   └── dawna-roadmap.md         # Original phase-by-phase plan and estimates.
 ├── scripts/
 │   ├── check_tool_calling.py   # Phase 0 smoke test: does the Ollama model reliably
 │   │                            # emit structured tool calls? (fake get_weather tool)
@@ -194,7 +194,7 @@ echo-type has the same bridge).
 ## Single-instance guard
 
 `main()` calls `_acquire_single_instance()` before doing anything else. It opens
-a named Windows mutex (`LocalVoiceAssistant_SingleInstance`) via
+a named Windows mutex (`Dawna_SingleInstance`) via
 `kernel32.CreateMutexW`; if `GetLastError() == ERROR_ALREADY_EXISTS` (183), a
 second instance was already running and this one logs a warning and exits
 immediately instead of starting up.
@@ -696,7 +696,7 @@ request after using it. `processing` is the short transcribe-and-decide blip
 (~1-2s) and stays compact. `working` means a tool is actually executing -
 which for the connector tools means 30-60s in a headless Claude call - so it
 expands the card and *names the activity* ("Creating the event…"). Both use
-the pewter lamp, since both mean "busy"; the layout and the text do the
+the LAMP_PROC lamp, since both mean "busy"; the layout and the text do the
 distinguishing, which is more useful than a colour difference because it
 tells you *what* is taking the time rather than just that something is.
 `llm.run()` takes an `on_tool` callback for this; `main.py` maps tool names
@@ -714,12 +714,20 @@ letter-spacing, no hover transitions, and noticeably cruder text rendering.
 Everything the design leaned on visually was in the set tkinter can't do.
 PySide6 costs ~100MB installed; see docs/BUGS.md for the full story.
 
-**`theme.py`** - the palette (warm-carbon chassis, bone text, four "lamp"
-colors - vermilion/pewter/sodium/jade for recording/processing/confirm/done),
-the card geometry constants, and `STYLESHEET`, a Qt stylesheet holding
-everything visual that isn't hand-painted. The palette is deliberately NOT
-echo-type's blue-black/indigo, so the two overlays are never confused if both
-are on screen at once.
+**`theme.py`** - the palette ("Amethyst": deep violet chassis, lavender-white
+text, five "lamp" colors - amethyst/orchid/sodium/mint/rose for
+recording/processing/confirm/done/error), the card geometry constants, and
+`STYLESHEET`, a Qt stylesheet holding everything visual that isn't
+hand-painted. The palette is deliberately NOT echo-type's blue-black/indigo,
+so the two overlays are never confused if both are on screen at once.
+Recolored from an earlier warm-carbon/bone palette on 2026-08-17 to match a
+new design mockup; only `CHASSIS_HI` (surface) and `BONE` (text) are the
+mockup's actual anchors, with the rest of the chassis/text ramp derived from
+those two via `theme.mix()` so the brightness ordering carries over exactly.
+The mockup had no confirm-state swatch, so `LAMP_GATE` (sodium) was kept
+unchanged from the old palette; every other lamp maps to a new swatch,
+including `LAMP_ERR`, a color the old palette didn't have - error used to
+just reuse the recording color, and now has its own.
 
 **`overlay.py`** - the `Overlay` class, a frameless `QWidget`. Never taking
 focus is the hard requirement, and Qt covers most of it declaratively:

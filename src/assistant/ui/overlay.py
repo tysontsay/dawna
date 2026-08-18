@@ -398,7 +398,7 @@ class Overlay(QWidget):
             "processing": theme.LAMP_PROC,
             "working": theme.LAMP_PROC,
             "confirm": theme.LAMP_GATE,
-            # Vermilion, not the gate's sodium: while the key is held the mic
+            # LAMP_REC, not the gate's sodium: while the key is held the mic
             # is genuinely open, and "the mic is live" is what that colour
             # means everywhere else in this app. The CONFIRM dot below stays
             # sodium, so the card says both things at once - mic hot, gate
@@ -406,7 +406,7 @@ class Overlay(QWidget):
             "confirm_listening": theme.LAMP_REC,
             "response": theme.LAMP_OK,
             "done": theme.LAMP_OK,
-            "error": theme.LAMP_REC,
+            "error": theme.LAMP_ERR,
         }.get(self.state, theme.BONE_2)
 
     def _place(self) -> None:
@@ -473,11 +473,28 @@ class Overlay(QWidget):
         self.state = "processing"
         self._show()
 
+    def show_transcript(self, text: str) -> None:
+        """What the mic actually heard, shown right after transcription and
+        before the model ever sees it. Added after a live session where a
+        mis-transcription silently drove the wrong tool call and there was no
+        way to tell, short of reading the console, whether the words were
+        even heard correctly. Still the same "processing" state (a tool may
+        run next and replace this with show_working/show_response) - just no
+        longer blank while it decides what to do."""
+        self.dot.set_color(theme.LAMP_PROC)
+        self.label.setText("HEARD")
+        self.text.setText(f"“{text}”" if text else "(nothing heard)")
+        self.buttons.setVisible(False)
+        self.btn_primary.setVisible(False)
+        self.btn_secondary.setVisible(False)
+        self.body.setVisible(True)
+        self._show()
+
     def show_working(self, activity: str) -> None:
         """A tool is actually running. Distinct from `processing` on purpose:
         processing is the short transcribe-and-decide blip (~1-2s), whereas a
         tool that shells out to the headless Claude CLI can take 30-60s. Same
-        pewter lamp because both mean "busy", but this one names what it's
+        LAMP_PROC lamp because both mean "busy", but this one names what it's
         doing and expands the card, so a long wait reads as deliberate work
         rather than a hang."""
         self._auto_hide_ms = None

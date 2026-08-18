@@ -7,36 +7,9 @@ looks the same. The palette is deliberately NOT echo-type's blue-black/indigo
 confused if both are on screen at once.
 
 The organizing idea, carried over from the published design mockup: colour
-means state, and nothing else on this surface gets to use it. The four "lamp"
+means state, and nothing else on this surface gets to use it. The lamp
 colours below are the only chroma anywhere in the overlay.
 """
-
-# -- palette: warm carbon chassis + bone text -------------------------------
-
-CHASSIS = "#1E1B17"
-CHASSIS_HI = "#262119"
-CHASSIS_EDGE = "#3A342C"
-BONE = "#EFE9DE"
-BONE_2 = "#A79E92"
-BONE_3 = "#787066"
-
-# instrument lamps - each means exactly one state, never decoration
-LAMP_REC = "#E8543C"   # recording - vermilion
-LAMP_PROC = "#93A7AC"  # processing - pewter
-LAMP_GATE = "#E7A33F"  # confirm - sodium
-LAMP_OK = "#57B98C"    # response / done - jade
-
-FAMILY = "Segoe UI"
-FAMILY_MONO = "Cascadia Mono"
-
-# Card geometry (logical px; Qt handles DPI scaling itself, unlike tkinter
-# where every dimension had to be multiplied by a scale factor by hand).
-# Deliberately compact - this thing sits over whatever you're actually doing,
-# so it should read at a glance without claiming much screen.
-WIDTH = 370
-ROW_H = 60
-RADIUS = 16
-MARGIN = 20  # empty space around the card, so the drop shadow has room
 
 
 def _hex_to_rgb(h: str) -> tuple[int, int, int]:
@@ -54,6 +27,47 @@ def mix(a: str, b: str, t: float) -> str:
     ra, ga, ba = _hex_to_rgb(a)
     rb, gb, bb = _hex_to_rgb(b)
     return _rgb_to_hex((ra + (rb - ra) * t, ga + (gb - ga) * t, ba + (bb - ba) * t))
+
+
+# -- palette: "Amethyst" - deep violet chassis + lavender-white text --------
+# Swapped in from a design mockup (2026-08-17). Only two colours are the
+# mockup's actual anchors - CHASSIS_HI (its "surface" swatch) and BONE (its
+# "text" swatch); the rest of the chassis/text ramp is derived from those two
+# with mix() so the brightness relationships that made the old warm-carbon
+# palette read correctly (button < card body < border, text > label > meta)
+# carry over unchanged instead of being hand-picked to accidentally match.
+
+CHASSIS_HI = "#17101F"                      # card body ("surface" swatch)
+CHASSIS = mix(CHASSIS_HI, "#000000", 0.22)  # resting buttons - darker than the card
+CHASSIS_EDGE = mix(CHASSIS_HI, "#FFFFFF", 0.16)  # borders - lighter than the card
+BONE = "#EDE6F3"                            # primary text ("text" swatch)
+BONE_2 = mix(BONE, CHASSIS_HI, 0.37)        # state label
+BONE_3 = mix(BONE, CHASSIS_HI, 0.60)        # meta text / resting icon strokes
+
+# instrument lamps - each means exactly one state, never decoration
+LAMP_REC = "#B672F0"   # recording - amethyst ("record" swatch)
+LAMP_PROC = "#E48AD3"  # processing - orchid ("process" swatch)
+LAMP_GATE = "#E7A33F"  # confirm - sodium, kept from the old palette: the
+                        # mockup has no confirm state to source a colour
+                        # from, and sodium reads as "needs input" against
+                        # every other lamp here without colliding with any
+                        # of them the way a fifth purple/pink tone would.
+LAMP_OK = "#7ED9A8"    # response / done - mint ("success" swatch)
+LAMP_ERR = "#FF6B8A"   # error - rose ("error" swatch). Previously error
+                        # reused LAMP_REC (recording); the mockup gives it
+                        # its own swatch so the two are now visually distinct.
+
+FAMILY = "Segoe UI"
+FAMILY_MONO = "Cascadia Mono"
+
+# Card geometry (logical px; Qt handles DPI scaling itself, unlike tkinter
+# where every dimension had to be multiplied by a scale factor by hand).
+# Deliberately compact - this thing sits over whatever you're actually doing,
+# so it should read at a glance without claiming much screen.
+WIDTH = 370
+ROW_H = 60
+RADIUS = 16
+MARGIN = 20  # empty space around the card, so the drop shadow has room
 
 
 # -- stylesheet --------------------------------------------------------------

@@ -8,12 +8,18 @@ build_tool_schemas() is what llm.py passes to Ollama's `tools` param, and
 llm.py's dispatch table maps each tool name back to the function here.
 """
 
+import ctypes
 import datetime
+import logging
 import os
 import shutil
 import subprocess
 import tempfile
+import time
+from ctypes import wintypes
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 def get_current_time() -> str:
@@ -158,6 +164,24 @@ CONFIRM_REQUIRED = frozenset({
     "move_file",
     "rename_file",
     "delete_file",
+})
+
+
+# Tools that DO something rather than report something. An exchange that used
+# one of these is never stored in conversation memory - see main.py.
+#
+# The distinction that matters is not "is it dangerous" but "does replaying it
+# later state something false". "You have a meeting at 3pm" stays true, and is
+# exactly the context that makes a follow-up like "what about tomorrow" work.
+# "I've opened Claude for you" describes a one-off event that is over, and
+# replaying it taught the model that opening had already been handled: with one
+# such turn in history, qwen2.5:7b called open_app 0/6 times and asserted
+# success instead. Strengthening the system prompt only got that to 2/6, so the
+# guarantee lives here in code - the same conclusion as the open_app allowlist.
+# See docs/BUGS.md.
+ACTION_TOOLS = CONFIRM_REQUIRED | frozenset({
+    "open_app",
+    "open_file",
 })
 
 
@@ -383,12 +407,21 @@ DELETE_FILE_SCHEMA = {
     "function": {
         "name": "delete_file",
         "description": (
+            # NOTE: this description states what the tool DOES. It must never
+            # tell the model how to word its reply ("tell the user it was
+            # moved for review..."), which an earlier version did - and that
+            # caused a real bug: asked to delete a CALENDAR event, the
+            # assistant reported having sent it to the file review folder.
+            # Tool descriptions sit in context for EVERY request, not just
+            # ones that call this tool, so a phrasing instruction here leaks
+            # into unrelated answers. Response shaping belongs in llm.py's
+            # _SYSTEM_PROMPT; what this tool did is already carried by its own
+            # return value. See docs/BUGS.md.
             "Remove one file from where it currently lives, given its full "
-            "path. The file is NOT deleted - it is moved to the user's review "
-            "folder so they can check it and delete it themselves later. Tell "
-            "the user it was moved for review, not deleted. Asks the user to "
-            "confirm first. Use search_files to find the path. Call this once "
-            "per file - do not guess at paths."
+            "path. The file is not destroyed - it is moved to a holding "
+            "folder the user empties themselves. Asks the user to confirm "
+            "first. Use search_files to find the path. Call this once per "
+            "file - do not guess at paths."
         ),
         "parameters": {
             "type": "object",
@@ -538,6 +571,121 @@ def app_names(cfg: dict) -> list[str]:
     return sorted(k for k in cfg["tools"]["open_app"] if not k.startswith("_"))
 
 
+# How long to wait for a launched app's process to appear before calling it a
+# failure. Generous because a cold start off a slow disk is not a failure -
+# _wait_for_process returns the moment it sees the process, so a fast app
+# costs a fraction of this and only a genuine failure pays it in full.
+OPEN_APP_VERIFY_SECONDS = 8.0
+OPEN_APP_POLL_SECONDS = 0.25
+# Used only when there's no process name to watch for: just long enough to
+# notice a command that dies instantly with an error.
+OPEN_APP_SETTLE_SECONDS = 0.4
+
+TH32CS_SNAPPROCESS = 0x00000002
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    """Win32 PROCESSENTRY32W - one entry from a process snapshot."""
+
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+def _process_running(image_name: str) -> bool:
+    """True if a process with this executable name is running.
+
+    Deliberately the Win32 snapshot API via ctypes rather than shelling out to
+    `tasklist`. Two reasons, and the first is the important one:
+
+    1. CLAUDE.md's safety rules exist because this project *removed* command
+       execution when `run_shell_command` was dropped. Adding a spawned
+       command back in - even a fixed, well-quoted one - re-opens a door that
+       was deliberately closed, and "it's only tasklist" is how that door gets
+       propped open. Nothing here runs a command at all.
+    2. This gets polled repeatedly while waiting for an app to start.
+       Spawning a process per poll to ask "has a process started" is both
+       slow and slightly absurd.
+
+    Never raises - a verification helper that can crash the tool it's meant to
+    make safer would be a poor trade. Returns False if the API misbehaves,
+    which degrades to "couldn't confirm", never to a false success.
+    """
+    wanted = image_name.lower()
+    if not wanted.endswith(".exe"):
+        wanted += ".exe"
+
+    snapshot = None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snapshot == INVALID_HANDLE_VALUE:
+            return False
+
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.lower() == wanted:
+                return True
+            ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        return False
+    except Exception:
+        log.exception("Could not enumerate processes to verify %s", image_name)
+        return False
+    finally:
+        if snapshot not in (None, INVALID_HANDLE_VALUE):
+            ctypes.windll.kernel32.CloseHandle(snapshot)
+
+
+def _wait_for_process(image_name: str) -> bool:
+    """Poll for up to OPEN_APP_VERIFY_SECONDS, returning as soon as the
+    process appears. False means it never did."""
+    deadline = time.monotonic() + OPEN_APP_VERIFY_SECONDS
+    while time.monotonic() < deadline:
+        if _process_running(image_name):
+            return True
+        time.sleep(OPEN_APP_POLL_SECONDS)
+    return False
+
+
+def _normalize_open_command(entry) -> tuple[list[str], str | None]:
+    """Turn one allowlist value into (command_list, process_to_watch_for).
+
+    Three accepted config shapes, so existing entries keep working:
+      "C:\\path\\app.exe"                     -> single path
+      ["explorer.exe", "shell:AppsFolder\\.."] -> command with arguments
+      {"command": <either of the above>, "process": "App.exe"}
+
+    When no "process" is given, it's inferred from the command - but only for
+    a direct .exe path. A launcher like explorer.exe or Update.exe is NOT the
+    process that ends up running, so inferring from those would verify the
+    wrong thing and report failure for a perfectly good launch; those entries
+    need "process" spelled out, and get no verification without it.
+    """
+    process = None
+    if isinstance(entry, dict):
+        process = entry.get("process")
+        entry = entry["command"]
+
+    command = [entry] if isinstance(entry, str) else list(entry)
+
+    if process is None and len(command) == 1 and command[0].lower().endswith(".exe"):
+        process = Path(command[0]).name
+
+    return command, process
+
+
 def open_app(name: str, cfg: dict) -> str:
     allowlist = cfg["tools"]["open_app"]
     known = app_names(cfg)
@@ -557,15 +705,45 @@ def open_app(name: str, cfg: dict) -> str:
         else:
             return f"Unknown app {name!r}. Known apps: {', '.join(known)}"
 
-    # A config value is either a single path or a full command with args.
-    # Normalizing to a list means Popen is called the same way for both.
-    if isinstance(command, str):
-        command = [command]
+    command, process = _normalize_open_command(command)
 
     # No shell=True: the model's text is never interpreted by a shell. It can
     # only ever pick a key, and we run that key's pre-written command.
-    subprocess.Popen(command)
-    return f"Opened {requested}"
+    already = _process_running(process) if process else False
+    try:
+        proc = subprocess.Popen(command)
+    except OSError as exc:
+        return f"Could not open {requested}: {exc}"
+
+    if process is None:
+        # Nothing to watch for, so the most this can honestly claim is that the
+        # command started. The one real failure it can still catch is the
+        # command dying immediately with an error.
+        time.sleep(OPEN_APP_SETTLE_SECONDS)
+        code = proc.poll()
+        if code not in (None, 0):
+            return f"Failed to open {requested}: the launch command exited with code {code}."
+        return f"Started {requested} (could not verify it actually opened)."
+
+    if already:
+        # Launching again is usually a no-op for single-instance apps, so
+        # "Opened it" would be misleading - the window may not even come
+        # forward. Say what is actually true.
+        return f"{requested} was already running."
+
+    if _wait_for_process(process):
+        return f"Opened {requested}"
+
+    # THE case this whole mechanism exists for. GitHub Desktop's Squirrel stub
+    # exits 0 having launched nothing, so both Popen and the exit code look
+    # perfectly healthy while no window ever appears - and open_app reported
+    # "Opened github desktop" for a launch that did not happen. See
+    # docs/BUGS.md.
+    return (
+        f"Failed to open {requested}: the command ran without error but "
+        f"{process} never started. The entry for {requested!r} in the "
+        f"open_app config is probably pointing at the wrong thing."
+    )
 
 
 def build_open_app_schema(cfg: dict) -> dict:
@@ -933,14 +1111,31 @@ CREATE_CALENDAR_EVENT_SCHEMA = {
 # rather than guess when a description could match more than one event, and
 # to respect recurring-series boundaries (delete the one occurrence described,
 # not the whole series, unless the user actually asked for that).
+# The "unless the choice doesn't matter" clause was added after this
+# deadlocked live. Two near-identical events ("Hangout with Chris" and
+# "Hanging out with Chris", same day, same 5-9pm slot) could not be told
+# apart by any description, so every attempt was refused as ambiguous - and
+# the refusal asked the user to "be more specific next time", which for true
+# duplicates is impossible. Tyson said "it doesn't matter which" repeatedly
+# and had no way to act on it: a safety rule with no escape hatch stops being
+# a safety rule and becomes a dead end.
+#
+# The bounded escape: permission to pick applies to ONE event, and the answer
+# must say which one went and how many are left, so "delete the duplicate"
+# can never quietly become "delete both".
 _DELETE_SAFETY_INSTRUCTION = (
     "Only delete an event if you can identify exactly one unambiguous match. "
     "If more than one event could match this description, do NOT delete "
     "anything - instead list the candidates you found and explain the "
-    "ambiguity so the user can be more specific next time. If the matching "
-    "event is part of a recurring series, delete only the single occurrence "
-    "described, not the whole series, unless the user explicitly asked to "
-    "delete the whole series."
+    "ambiguity so the user can be more specific. EXCEPTION: if the request "
+    "says the choice between similar events does not matter (for example "
+    "\"it doesn't matter which\", \"either one\", \"just one of them\", "
+    "\"they are duplicates\"), then delete exactly ONE of the matching "
+    "events and state clearly which one you deleted and how many similar "
+    "events are still left. Never delete more than one event per request, "
+    "whatever the wording. If the matching event is part of a recurring "
+    "series, delete only the single occurrence described, not the whole "
+    "series, unless the user explicitly asked to delete the whole series."
 )
 
 
@@ -995,8 +1190,15 @@ DELETE_CALENDAR_EVENT_SCHEMA = {
                     "description": (
                         "The event to delete as the user described it, e.g. "
                         "\"the duplicate work event on Wednesday\" or \"my "
-                        "3pm meeting with Bob tomorrow\" - include everything "
-                        "they said that identifies which event they mean"
+                        "3pm meeting with Bob tomorrow\". Include everything "
+                        "they said that identifies which event they mean, AND "
+                        "copy through any words giving permission to choose "
+                        "between similar events (\"it doesn't matter which\", "
+                        "\"either one\", \"they're duplicates\"). Those words "
+                        "are essential: without them a request about two "
+                        "identical events is refused as ambiguous, so "
+                        "dropping them leaves the user unable to delete "
+                        "either one."
                     ),
                 },
             },

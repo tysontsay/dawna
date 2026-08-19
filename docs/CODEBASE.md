@@ -57,6 +57,10 @@ dawna/
 │   │                              # (user, assistant) text turns, so follow-ups
 │   │                              # like "what about tomorrow" have context. See
 │   │                              # "Short-term conversation memory" below.
+│   ├── vault.py                  # Persistent, cross-session memory: embedding
+│   │                              # retrieval over a folder of markdown notes
+│   │                              # (an Obsidian vault). sync_index/retrieve/
+│   │                              # add_note. See "Persistent memory vault" below.
 │   ├── tools.py                  # The tools themselves: one function + its JSON
 │   │                              # schema side by side. get_current_time,
 │   │                              # search_files, open_file, rename_file,
@@ -68,7 +72,9 @@ dawna/
 │   │                              # headless Claude CLI call via the shared
 │   │                              # _run_headless_claude() helper - see
 │   │                              # "web_search" and "Calendar / Gmail /
-│   │                              # Notion connector tools" below)
+│   │                              # Notion connector tools" below), add_vault_note
+│   │                              # (confirm-gated write to the memory vault) and
+│   │                              # reset_memory (clears ConversationMemory only)
 │   ├── llm.py                    # The tool-calling loop: Ollama chat → execute any
 │   │                              # requested tool → feed result back → final answer
 │   └── ui/                       # The overlay - a floating card shown while
@@ -438,6 +444,71 @@ Both failure modes were caught by looping the same prompt several times rather
 than trying it once. Tool-calling behaviour is non-deterministic, so a single
 successful test proves very little — this is the schema-tuning cost the roadmap's
 risk section warned about.
+
+## split_screen — Win32 window positioning, no confirmation gate
+
+`split_screen(left, right, cfg)` snaps two apps to the left/right halves of the
+primary monitor's work area, launching either one first (via the same allowlist
+`open_app` uses) if it isn't already running. Added 2026-08-18, at Tyson's
+request. Unlike the write tools, it does **not** go through the `confirm(...)`
+gate — Tyson's call: moving/resizing a window is fully reversible (drag it
+back, run `split_screen`/`open_app` again) and touches nothing outside the
+current session, closer in kind to `open_app` than to `delete_file` or a
+calendar write. It's in `tools.ACTION_TOOLS` though, same reasoning as
+`open_app`: "I split your screen" is a one-off event, not a fact that stays
+true, so it must never be replayed from conversation memory.
+
+App-name resolution is shared with `open_app` via `_resolve_app_entry()` (exact
+match, then unambiguous prefix match, against `tools.open_app` in config) - two
+separate copies of that logic would have been one more thing to keep in sync.
+
+**All window work is ctypes calls into `user32`/`dwmapi`, not pywin32** - no new
+dependency, and (per CLAUDE.md's Safety Rules) no shelling out to a command,
+which is exactly the surface `run_shell_command` was dropped to remove.
+Unlike `_process_running()`'s existing ctypes use, every user32/dwmapi call
+here gets an explicit `argtypes`/`restype` - ctypes' default type-guessing for
+pointer-sized (`HWND`) arguments isn't reliable on 64-bit Windows, and a wrong
+guess doesn't raise, it corrupts the call silently.
+
+Finding "the app's window" turned out to be the hard part, and every guard
+below was added because a live test against a real app broke it, not
+speculatively:
+
+- **A process name isn't a window.** `_find_main_window()` enumerates every
+  top-level window and picks the largest visible, titled one owned by the
+  target PID(s) - "largest" so a multi-window app's real UI wins over some
+  small utility window.
+- **`_hosts_pid()` looks one level into child windows too.** Confirmed live
+  with Calculator: its visible window belongs to a shared host process,
+  `ApplicationFrameHost.exe`, not `CalculatorApp.exe` (the process
+  `split_screen` actually launches/watches) - the app's own process owns only
+  a child window inside that host frame. This is a legacy-UWP hosting
+  pattern, not unique to Calculator.
+- **`_EXCLUDED_WINDOW_CLASSES` blocks the desktop shell.** Found live testing
+  against `explorer.exe`: that process also owns the desktop icon layer
+  ("Program Manager", class `Progman`) and the taskbar (`Shell_TrayWnd`), and
+  Progman is visible, titled, and full-screen — it out-sized every real
+  candidate and got picked as "explorer's window". `SetWindowPos` on it was
+  silently ignored by Windows in testing (nothing visibly moved), but nothing
+  guarantees that on every Windows build, and the failure mode if it didn't -
+  the desktop icon layer resized to a quarter of the screen - is exactly what
+  the Safety Rules exist to prevent. Excluding by class is what actually fixes
+  it; PID, title, and size all looked like a legitimate match.
+- **`_is_window_cloaked()` skips DWM-cloaked windows** - visible per
+  `IsWindowVisible` but not actually on any monitor (e.g. a UWP app parked on
+  another virtual desktop). Not yet caught live the way the two guards above
+  were; included because it's the same class of "technically matches, isn't
+  really the window" failure and is cheap to check.
+- The calculator/vscode `open_app` config entries needed `"process"` spelled
+  out explicitly to make any of this possible at all - see "The open_app
+  allowlist" above and the config's own `_comment`.
+
+**Verified live** (not just unit-level): calculator+explorer and chrome+vscode,
+with window rects read back independently via a second ctypes script after
+each run to confirm they land exactly on the work-area halves - not just that
+`split_screen()` claimed success. **Not yet verified**: through the real
+`llm.run()` tool-calling path with a spoken request, or with genuine
+multi-window apps (Chrome/VS Code each only had one window during testing).
 
 ## web_search — the first tool that leaves the machine
 
@@ -1000,8 +1071,9 @@ result.
 
 **Two independent limits**, both in `config/default_config.json`'s `memory`
 block:
-- `max_turns` (12) - a hard cap on how many turns are replayed, evicted
-  oldest-first in `add_turn()`.
+- `max_turns` (30) - a hard cap on how many turns are replayed, evicted
+  oldest-first in `add_turn()`. Raised from 12 on 2026-08-17 after measuring
+  the real cost on this rig - see docs/BUGS.md.
 - `idle_timeout_seconds` (600 = 10 minutes) - `as_messages()` checks how long
   it's been since the last turn and clears the whole buffer if it's been too
   long, so a request after a break doesn't get quietly resolved against a
@@ -1025,6 +1097,69 @@ voice-confirm path above) never calls `llm.run()` and never touches
 (via a monkeypatched clock, not a real sleep) with no GPU/Ollama/network
 needed - re-run it after any edit to `memory.py`.
 
+## Persistent memory vault — `src/assistant/vault.py` (2026-08-17)
+
+A second, *durable* memory alongside `ConversationMemory` above: a folder of
+markdown notes (an Obsidian vault, `memory.vault.folder` in config, default
+`C:\Users\tyson\Dawna Memory Vault`) that Dawna reads from on every turn and
+writes to only when explicitly asked. Where `ConversationMemory` resets on
+restart and expires after 10 minutes idle, the vault persists indefinitely
+and is meant to be curated - by Tyson by hand in Obsidian, and by Dawna via
+the confirm-gated `add_vault_note` tool.
+
+**Retrieval is embedding-based, not a model-driven "read this file" tool
+call** - chosen after live-testing a "roadmap + fetch" alternative (model
+sees an index, calls a tool to fetch a note) that measured 4-5x slower and,
+on the first live test, caused the model to call the wrong tool entirely
+(`notion_search` instead of the intended fetch tool) - the same
+tool-misrouting class as the `open_app`/`drive_search` history elsewhere in
+this file. See docs/BUGS.md for the numbers.
+
+**How it works:**
+- `vault.sync_index(cfg)` scans `**/*.md` under the vault folder. Each note's
+  content is hashed; only a note that's new or whose hash has changed gets
+  sent through `nomic-embed-text` (a small local embedding model, pulled
+  separately via `ollama pull nomic-embed-text`) to get a vector. The index
+  (path → hash + vector) is persisted as `.dawna_index.json` inside the vault
+  folder itself. Called once at startup (`main.py::main()`), and again right
+  after any vault write, so a note added mid-session is retrievable
+  immediately rather than only after the next restart. **Not a live
+  file-watcher** - a note hand-edited in Obsidian while Dawna is already
+  running isn't picked up until the next sync.
+- `vault.retrieve(query, cfg)` embeds only the live query (one small call),
+  compares it against the already-computed note vectors with plain Python
+  cosine similarity, and returns the single best-matching note's full text if
+  it clears `memory.vault.min_similarity` - else `None`. This is why
+  embedding retrieval is fast regardless of vault size: the expensive part
+  (embedding note content) already happened in `sync_index`, so a turn only
+  ever pays for one small embedding call plus arithmetic, not a model
+  decision.
+- `llm.run()` calls `vault.retrieve()` right after building the base message
+  list (before `history`, after the system prompt) and, if it gets a note
+  back, inserts it as one more system message **before the tool-calling loop
+  starts** - present on the model's first call, no extra round trip. This is
+  the whole point of choosing embedding retrieval over "roadmap + fetch."
+- `tools.add_vault_note(note, fact, cfg, confirm)` is the only write path -
+  confirm-gated (`tools.CONFIRM_REQUIRED`) because a wrong or garbled fact
+  becoming trusted memory later is the real risk, not the write mechanics.
+  The actual file write (`vault.add_note()`) is **append-only** - creates the
+  note if it doesn't exist, otherwise adds one bullet - so a bad write can
+  never destroy existing content, and is contained to the vault folder via
+  the same `resolve()`-then-`is_relative_to()` pattern `tools._resolve_managed_path`
+  uses for file management.
+
+**`min_similarity` was tuned against real scores, not guessed** - see
+docs/BUGS.md for the actual numbers from a single-note vault; expect this to
+need revisiting as more, more varied notes accumulate.
+
+**`reset_memory`** (a spoken "forget this conversation" / "clear your
+memory") lives in this section only by association - it clears the
+*short-term* `ConversationMemory`, never the vault. It's the one tool with no
+paired implementation in `tools.py`: it needs the running
+`ConversationMemory` instance, which only `main.py` holds, so it's wired
+straight from `llm.run()`'s injected `reset_memory` callable (same pattern as
+`confirm`) - see `llm._build_dispatch_table`'s docstring.
+
 ## Adding a new tool
 
 Three edits, all small — this is the pattern to copy:
@@ -1044,9 +1179,10 @@ Anything with real side effects additionally needs a confirmation step before it
 executes — see CLAUDE.md's non-negotiable safety rules, and `create_calendar_event`/
 `delete_calendar_event` (above) for the pattern: `tools._confirm_yes_no(message)`.
 `open_app` only launches allowlisted apps, `search_files`/`calendar_events`/
-`gmail_search`/`notion_search` are read-only, and `web_search` was a
-deliberate exception (see above) — those are the only tools so far that skip
-it.
+`gmail_search`/`notion_search` are read-only, `split_screen` only
+moves/resizes windows of allowlisted apps (fully reversible, see "split_screen"
+above), and `web_search` was a deliberate exception (see above) — those are
+the only tools so far that skip it.
 
 Before trusting a new tool, test it through `llm.run()` (the real Ollama
 tool-calling loop), not just by calling the Python function directly — that's
@@ -1079,3 +1215,11 @@ works, not that Ollama will ever choose to call it.
 | Change how a spoken utterance is routed (gate vs. new request) | `main.py` → `on_start()`/`on_stop()` (`ui.is_confirm_pending()`) and `_answer_pending_confirm()` |
 | Change the "didn't catch that" wording | `src/assistant/ui/overlay.py` → `UNCLEAR_HINT` |
 | Change how many turns of conversation memory are kept, or how long idle before it resets | `config/default_config.json` → `memory.max_turns` / `memory.idle_timeout_seconds` (no code change needed) |
+| Change how large a context window the model gets | `config/default_config.json` → `llm.num_ctx` |
+| Make Dawna respond faster / stop reloading models | `config/default_config.json` → `llm.keep_alive` (how long models stay pinned in VRAM). This is the biggest latency lever — warm ~0.3s vs ~6.5s cold. See "Runtime optimization" in docs/BUGS.md |
+| Change what gets pre-loaded at startup | `main.py` → `_warm_up()` |
+| Stop Ollama from using the display GPU | **Not in this repo** — Windows user env vars `CUDA_VISIBLE_DEVICES` (compute card UUID) *and* `OLLAMA_VULKAN=0`. Both are needed; Vulkan ignores the first. See docs/BUGS.md |
+| Restart Ollama without leaking VRAM | Unload models (`keep_alive: 0`) → wait for `/api/ps` to empty → then stop. Killing `ollama.exe` orphans VRAM-holding children |
+| Change where the memory vault lives, which embedding model it uses, or the retrieval threshold | `config/default_config.json` → `memory.vault.folder` / `.embedding_model` / `.min_similarity` (no code change needed) |
+| Add/edit what Dawna durably remembers | Edit `.md` files directly in the vault folder (Obsidian or any editor), or ask Dawna to add something (confirm-gated `add_vault_note`) |
+| Clear Dawna's short-term memory without restarting | Say "forget this conversation" / "clear your memory" (`reset_memory` tool) - does not touch the vault |

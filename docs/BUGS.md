@@ -11,6 +11,239 @@ Newest first.
 
 ---
 
+## Ollama was never GPU-pinned, and the obvious fix pushed a model ONTO the display card (2026-08-18)
+
+**Context:** Tyson asked to verify Ollama only ever uses the RTX 3060 (compute)
+and never the RTX 3060 Ti (drives his monitors). The roadmap already flagged
+this as a known gap - *"Ollama itself is not GPU-pinned by this app... it
+currently lands on the right GPU via its own most-free-VRAM heuristic, not a
+guarantee."* Confirmed true, and worse than it looked.
+
+**What the logs showed.** Ollama was launching with
+`extra_envs=map[CUDA_VISIBLE_DEVICES:0,1]` and `available_gpu_count=2` - both
+cards visible, no pinning. It happened to pick the 3060 only because that card
+had more free VRAM at the time (`available="11.0 GiB"` vs the Ti's `7.0 GiB`).
+A free-VRAM comparison, not a rule: any time the 3060 were the busier of the
+two, the model would land on the display card.
+
+**Also worth knowing: Ollama's GPU indices are the REVERSE of nvidia-smi's** on
+this machine. `nvidia-smi` calls the 3060 index 0; Ollama's discovery logged
+`gpu=0 total="8.0 GiB"` (the Ti) and `gpu=1 total="12.0 GiB"` (the 3060). This
+is exactly the index-reordering hazard CLAUDE.md already cites as the reason
+Dawna pins whisper by *UUID*, and it applies to Ollama too - pinning by index
+here would have silently selected the wrong card.
+
+**The fix that made it worse.** Setting user-level
+`CUDA_VISIBLE_DEVICES=<3060 UUID>` and restarting Ollama did correctly restrict
+the CUDA backend (`filter_id=GPU-3c8507f4-...` on the 3060). But this build of
+Ollama (0.32.14) also ships a **Vulkan** backend, and **Vulkan does not respect
+`CUDA_VISIBLE_DEVICES`**. Hiding the Ti from CUDA left Vulkan as the only
+backend that could still see it, and since the 3060 now looked busy (5.8 GiB
+free) while the Vulkan-visible Ti looked free (7.3 GiB), Ollama chose:
+
+```
+selecting single GPU ... library=Vulkan name=Vulkan0 description="NVIDIA GeForce RTX 3060 Ti"
+```
+
+The model loaded onto the display card - the precise outcome the change was
+meant to prevent. Caught immediately because the verification step watched
+*both* cards' VRAM rather than just confirming the 3060 was in use.
+
+**Fix that actually works** - two user-level env vars, both required:
+- `CUDA_VISIBLE_DEVICES=GPU-3c8507f4-5815-784c-0060-0e03133b2ed8` (by UUID, not
+  index, for the reordering reason above)
+- `OLLAMA_VULKAN=0` - closes the Vulkan escape hatch.
+
+An earlier attempt used `OLLAMA_LLM_LIBRARY=cuda_v13` instead, which also
+worked, but was **deliberately replaced**: it pins a specific CUDA version
+directory, so an Ollama update renaming it to `cuda_v14` could break loading or
+silently fall back to CPU. `OLLAMA_VULKAN=0` expresses the actual intent and
+isn't version-brittle.
+
+**Verified:** after the fix Ollama's discovery logs exactly one device
+(`inference compute ... description="NVIDIA GeForce RTX 3060"`, no Vulkan line,
+`OLLAMA_VULKAN:false`). Adversarial test - deliberately loaded two models to
+push the 3060 to 10080/12288 MiB, the same pressure that previously triggered
+the Vulkan fallback: the Ti stayed flat at ~1246 MiB and no Ti/Vulkan line
+appeared in the log. **Note these are Windows user-level env vars, not
+anything in this repo** - a fresh machine, a new Windows user, or a wiped
+environment needs them set again, and nothing in the code will warn you.
+
+**Side discovery: killing `ollama.exe` orphans its `llama-server.exe` children,
+which keep holding VRAM.** Reproduced twice by restarting Ollama during this
+work - each restart stranded a child (parent PID gone, process alive, VRAM
+held). This is almost certainly how the ~4.5GB `qwen2.5` orphan in the entry
+below was created. **Correct restart procedure: unload models first
+(`keep_alive: 0`), wait for them to leave `/api/ps`, then stop Ollama** -
+verified clean (0 MiB, no surviving `llama-server`).
+
+---
+
+## Runtime optimization pass: the slowness was model LOADING, not the model (2026-08-18)
+
+**Symptom:** Reported by Tyson - *"it takes so long for her to respond... I
+know we are using a bigger model, but shouldn't that make her quicker?"*
+
+**First, the misconception, because it shaped the search:** a bigger model is
+*slower*, not faster - more parameters means more arithmetic per generated
+token. `qwen3:8b` was chosen for tool-call reliability and that trade cost
+some latency. But that turned out to be almost irrelevant here: measured
+generation was ~0.1s. The felt slowness was something else entirely.
+
+**Investigation.** Profiled one utterance stage by stage rather than guessing.
+Steady-state was *fast* - back-to-back warm chat calls measured **0.31s and
+0.33s**. But individual calls intermittently spiked to 13-15s while producing
+only 5-17 output tokens, which is impossible as generation cost. Ollama
+reports `load_duration` separately from `prompt_eval`/`eval`, and the spikes
+were load-dominated: **a cold model load costs ~6.5s**, measured at 6.76s /
+7.27s / 6.86s across `num_ctx` 16384 / 8192 / 4096 - i.e. **flat**, which also
+rules out shrinking the context window as a fix.
+
+Three compounding causes, all confirmed against the live machine:
+
+1. **An orphaned `llama-server.exe` was holding ~4.5GB of VRAM.** `nvidia-smi`
+   showed GPU 0 at **12062 / 12288 MiB (98% full)** while the two models
+   actually in use only account for ~7.8GB. Three `llama-server.exe`
+   processes existed for two loaded models; the extra one (PID 23084, started
+   the previous evening) was serving blob `sha256-2bada8a74506`, which the
+   manifests identify as **`qwen2.5:7b-instruct`** - the model replaced the
+   day before. `/api/ps` did **not** list it, so Ollama had lost track of it:
+   asking Ollama to unload it returned `"done_reason":"unload"` and freed
+   nothing, confirming a genuine orphan that only a process kill can reclaim.
+   With no VRAM headroom, any pressure evicts the live model and the next
+   question pays a full reload.
+2. **No `keep_alive`, so idle models unloaded on Ollama's default timer.** No
+   `OLLAMA_*` env vars were set. For a push-to-talk assistant used in bursts
+   this is exactly wrong: every *first question after a break* paid the full
+   ~6.5s load. This was the single biggest lever.
+3. **Whisper lazy-loads on first transcription.** Measured 2.52s for the first
+   clip then 0.01s for identical ones after - so the first utterance of every
+   session silently carried whisper's load too.
+
+**Fix:**
+- `config` → `llm.keep_alive` (`"2h"`), threaded into every `ollama.Client`
+  call in `llm.py` *and* `vault.py` (the embedding call runs before the chat
+  model on every turn, so an evicted embedder adds its own delay to the front
+  of each utterance - measured 0.37s resident vs 2.28s cold).
+- `main.py::_warm_up()`, run on a daemon thread at startup: loads whisper and
+  makes one trivial Ollama call so both are resident before the first hotkey
+  press. Deliberately non-blocking and error-swallowing - it only moves *when*
+  the cost is paid; the lazy loads still work exactly as before if it fails or
+  if you speak before it finishes.
+
+**Verified:** end-to-end `llm.run()` before/after on the same queries -
+"what do you know about me" went **24.45s → 1.78s**. A deliberately cold
+session (both models unloaded) measured **12.57s for the first question vs
+1.90-3.70s warm**, which is precisely the cost `_warm_up()` now absorbs into
+startup. `keep_alive` confirmed working via `/api/ps` (`expires_at` moved 2h
+out). All five check scripts pass; `check_confirm_queue.py`'s `FakeClient`
+needed the new `keep_alive` kwarg added to its `chat`/`embed` signatures.
+
+**Not fixed, needs Tyson:** the orphaned ~4.5GB process. It cannot be
+reclaimed through Ollama's API and needs an explicit process kill, which was
+blocked pending permission. Until it's cleared, GPU 0 stays at ~98% and
+eviction pressure remains - `keep_alive` mitigates but does not remove that
+risk. **Also unmeasured:** whether `echo-type` running concurrently (it loads
+its own whisper onto the same card) contributes further pressure.
+
+**Symptom:** Reported by Tyson: asked the real running app "what do you know
+about me," and it sat "thinking" for over a minute with no answer.
+
+**Investigation.** Process inspection on the live `main.py` process (not
+logs - nothing was printing) showed: near-zero accumulated CPU (not
+crunching on anything), no child process running (ruling out a slow
+connector-tool call via the headless Claude CLI, which would show up as a
+`claude` subprocess), and an established TCP connection to Ollama that
+never resolved. Checked the `ollama` Python package's own source
+(`_client.py::BaseClient.__init__`) rather than assuming: its docstring
+says plainly `` `timeout`: None `` - and passing `timeout=None` to the
+underlying `httpx.Client` means **no timeout at all**, not "a generous
+default." Every `ollama.Client()` call in this project (`llm.py`'s chat
+calls since Phase 2, and `vault.py`'s embed calls added the same day) had
+been relying on whatever `httpx`'s bare default was and never actually got
+one - a stalled request on Ollama's side had nothing to time it out, so it
+would block the calling Python thread indefinitely. `vault.py` doubled the
+exposure: it added a new unbounded network call on *every single turn*,
+before the chat loop even starts, not just on tool calls.
+
+The root stall itself (why Ollama didn't respond that one time) was not
+pinned down - the live process was killed to unblock Tyson rather than
+attached to with a debugger. A follow-up direct run of the exact same
+query ("what do you know about me") afterward succeeded normally in
+24.45s with a correct, complete answer, so this looks like a one-off
+stall, not a reliably reproducible bug in the query itself.
+
+**Fix:** `config` → `llm.request_timeout_seconds` (90s), passed to every
+`ollama.Client()` call in `llm.py` and `vault.py`. 90s is generous relative
+to every latency measured in this project so far (worst observed: ~23s, a
+one-time model-swap warm-up) but bounded - a genuine stall now surfaces as
+a clear exception, caught by `main.py::_handle_utterance`'s existing
+`except Exception` wrapper (flashes an error state, does not crash the
+app), instead of hanging with no feedback and no recovery short of killing
+the process.
+
+**Verified:** the timeout value is read into both clients correctly; a real
+`llm.run()` call with the vault wired in still succeeds normally (24.45s,
+correct answer, well under the 90s cutoff); all five regression scripts
+(`check_memory`, `check_confirm_queue`, `check_file_management`,
+`check_voice_confirm`, `check_tool_calling`) still pass, including
+`check_confirm_queue.py`'s scripted `FakeClient`, which absorbs the new
+`timeout=` kwarg fine since it accepts `**_kw` unconditionally. The timeout
+itself was also exercised directly, not just trusted to exist: pointed a
+client at a port nothing listens on (`http://127.0.0.1:19999`) with
+`timeout=2` and confirmed it raised `httpx.ConnectTimeout` at 2.01s rather
+than hanging. **Still not verified: the exact original stall reproduced on
+demand** - a follow-up run of the same query that hung succeeded normally
+(24.45s), so whatever stalled Ollama that one time was not caught in the
+act; the timeout is confirmed to work in general, not confirmed to have
+been the precise failure mode Tyson hit.
+
+---
+
+## Memory vault: default similarity threshold cut off a real match, and a one-time GPU warm-up cost looked like a per-call regression (new feature)
+
+**Context:** Building the persistent memory vault (`src/assistant/vault.py`,
+embedding retrieval via `nomic-embed-text`) - two things found live during
+its own verification, not defects introduced elsewhere.
+
+**Finding 1 - `min_similarity` default was wrong, caught by actually
+measuring scores instead of trusting the guess.** The plan's starting value
+was 0.5. Against the single seed note (`people/tyson.md`), "what GPU is this
+running on" - genuinely answerable from that note - scored **0.464**, just
+under the cutoff, so `retrieve()` returned `None` for a question it should
+have answered. "What is the capital of France" (clearly unrelated) scored
+0.324, and a plausible-but-uncovered tech question ("should I buy more RAM
+for gaming") scored 0.473 - *above* the genuinely relevant GPU question.
+With only one note in the vault, the true-positive/false-positive gap is
+narrow enough that a single scalar threshold can't cleanly separate them.
+**Fix:** lowered to 0.42, which catches the real match without picking up
+the clearly-unrelated one - biased toward false positives (an irrelevant
+note occasionally added to context, cheap) over false negatives (memory
+that should have fired staying silent, defeats the feature). **Not
+independently verified beyond this one note** - flagged in the config
+comment that this needs revisiting as more, more varied notes accumulate,
+since a bigger vault should give the ranking cleaner signal to separate on.
+
+**Finding 2 - looked like embedding-before-chat costs latency every call;
+actually a one-time warm-up.** Live `llm.run()` calls after the vault was
+wired in occasionally spiked to 14-23s (vs. an established ~1-3s baseline)
+seemingly at random, which would have been a real regression if true -
+`vault.retrieve()` now calls a second model (`nomic-embed-text`) before
+every single chat call. Isolated with a tight A/B script (`chat only` vs.
+`embed then chat`, 4x each, back-to-back): `embed then chat` was slow
+(15.4s) on its *first* call only, then matched the `chat only` baseline
+(~0.3-0.4s) for the remaining three - and re-running the exact `llm.run()`
+sequence that first showed the spikes came back consistently fast (1.98s-
+2.60s) once both models had been warm together. **Conclusion: sharing the
+GPU between two different models costs a one-time warm-up when they first
+run together in a session, not a recurring per-call tax** - `/api/ps`
+confirmed both stay resident afterward (7.52GB + 323MB, well inside 12GB).
+Measured, not just asserted, because the alternative conclusion (embedding
+retrieval doubles model-swap cost every turn) would have been a real reason
+to reconsider the whole design.
+
+---
+
 ## qwen3:8b's default "thinking" mode made every call 10-20x slower (model upgrade)
 
 **Context:** Upgraded the local model from `qwen2.5:7b-instruct` to `qwen3:8b`

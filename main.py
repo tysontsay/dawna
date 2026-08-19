@@ -15,10 +15,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
+import ollama  # noqa: E402
 from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from assistant import gpu, llm, memory, tools, voice_confirm  # noqa: E402
+from assistant import gpu, llm, memory, tools, vault, voice_confirm  # noqa: E402
 from assistant.audio import Recorder  # noqa: E402
 from assistant.config import load_config  # noqa: E402
 from assistant.hotkeys import HotkeyManager  # noqa: E402
@@ -41,13 +42,57 @@ _TOOL_ACTIVITY = {
     "rename_file": "Renaming the file",
     "move_file": "Moving the file",
     "open_app": "Opening the app",
+    "split_screen": "Splitting the screen",
     "web_search": "Searching the web",
     "calendar_events": "Checking your calendar",
     "create_calendar_event": "Creating the event",
     "delete_calendar_event": "Deleting the event",
     "gmail_search": "Searching your email",
     "notion_search": "Searching Notion",
+    "add_vault_note": "Saving to memory",
+    "reset_memory": "Clearing memory",
 }
+
+
+def _warm_up(transcriber: Transcriber, cfg: dict) -> None:
+    """Pay the model-loading costs at startup instead of on the first thing
+    Tyson actually says.
+
+    Both models load lazily, and both loads are slow enough to feel: whisper
+    measured 2.52s on its first transcription then 0.01s after, and a cold
+    Ollama chat call measured ~6.5s vs ~0.3s warm. Left alone, that entire
+    ~9s lands on the first utterance of every session - the worst possible
+    moment, because it's the one where you're standing there waiting.
+
+    Runs on a daemon thread so startup isn't blocked: the hotkey is live
+    immediately, and if you somehow speak before this finishes, the lazy
+    loads still happen exactly as they did before - this only moves *when*
+    the cost is paid, never adds a new failure mode. Errors are logged and
+    swallowed for the same reason: a warm-up that fails must never stop the
+    app from starting, since the real path re-tries the load anyway.
+    """
+    try:
+        transcriber.load()
+        log.info("Warm-up: whisper model loaded")
+    except Exception:
+        log.exception("Warm-up: whisper load failed (will retry on first use)")
+
+    try:
+        # A trivial prompt with no tools - the point is only to get the
+        # weights resident, and llm.run()'s keep_alive then holds them there.
+        client = ollama.Client(
+            host=cfg["llm"]["ollama_url"], timeout=cfg["llm"]["request_timeout_seconds"]
+        )
+        client.chat(
+            model=cfg["llm"]["model"],
+            messages=[{"role": "user", "content": "hi"}],
+            think=False,
+            options={"num_ctx": cfg["llm"]["num_ctx"]},
+            keep_alive=cfg["llm"]["keep_alive"],
+        )
+        log.info("Warm-up: LLM resident")
+    except Exception:
+        log.exception("Warm-up: LLM warm-up failed (will load on first use)")
 
 
 def _acquire_single_instance() -> bool:
@@ -100,6 +145,12 @@ def main() -> None:
     )
     transcriber = Transcriber(cfg)
     conversation = memory.ConversationMemory(cfg)
+    # One-time per startup: (re)embeds any vault note that's new or changed
+    # since the last sync (checked by content hash, so an unchanged vault
+    # costs a handful of hash comparisons, not a re-embed). See
+    # vault.sync_index()'s docstring for why this isn't a live file-watcher.
+    vault.sync_index(cfg)
+    threading.Thread(target=_warm_up, args=(transcriber, cfg), daemon=True).start()
 
     # From here on, anything touching the overlay from another thread MUST go
     # through ui.post()/ui.confirm(), never call an Overlay method directly -
@@ -225,7 +276,10 @@ def _handle_utterance(
             ui.post(ui.overlay.show_working, activity)
 
         history = conversation.as_messages()
-        answer = llm.run(text, cfg, confirm=ui.confirm, on_tool=on_tool, history=history)
+        answer = llm.run(
+            text, cfg, confirm=ui.confirm, on_tool=on_tool, history=history,
+            reset_memory=conversation.clear,
+        )
 
         # An exchange that DID something never enters conversation memory.
         # "I've opened Claude for you" is true only at the moment it's said,

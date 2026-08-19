@@ -14,7 +14,7 @@ import re
 
 import ollama
 
-from . import tools
+from . import tools, vault
 
 log = logging.getLogger(__name__)
 
@@ -195,15 +195,28 @@ def _positional_confirm(base_confirm, index: int, total: int):
     return wrapped
 
 
-def _build_dispatch_table(cfg: dict, confirm=None) -> dict:
+def _reset_memory_tool(reset_memory) -> str:
+    """reset_memory has no cfg-driven implementation in tools.py - it clears
+    the running ConversationMemory instance, which only main.py holds. See
+    tools.RESET_MEMORY_SCHEMA's comment for why the schema still lives there
+    while the behavior is wired up here instead."""
+    if reset_memory is None:
+        return "No conversation memory to clear."
+    reset_memory()
+    return "Conversation memory cleared."
+
+
+def _build_dispatch_table(cfg: dict, confirm=None, reset_memory=None) -> dict:
     """Map tool name -> callable(**model_args). Tools that need config
     (the open_app allowlist, the search_files root) get cfg bound here via
     a closure, so dispatch() below can call every tool the same way,
     regardless of whether it happens to need cfg or not.
 
-    `confirm` is threaded through to just the two write tools - see
+    `confirm` is threaded through to the write tools - see
     tools.create_calendar_event's docstring for what it's for. Falls back to
-    tools.DEFAULT_CONFIRM (the console y/n) when nothing was passed in."""
+    tools.DEFAULT_CONFIRM (the console y/n) when nothing was passed in.
+    `reset_memory` is threaded through the same way, for the one tool that
+    needs the running ConversationMemory instance rather than cfg."""
     confirm_fn = confirm or tools.DEFAULT_CONFIRM
     return {
         "get_current_time": lambda: tools.get_current_time(),
@@ -217,6 +230,7 @@ def _build_dispatch_table(cfg: dict, confirm=None) -> dict:
             path, destination_folder, cfg, confirm=confirm_fn
         ),
         "open_app": lambda name: tools.open_app(name, cfg),
+        "split_screen": lambda left, right: tools.split_screen(left, right, cfg),
         "web_search": lambda query: tools.web_search(query, cfg),
         "calendar_events": lambda query: tools.calendar_events(query, cfg),
         "create_calendar_event": lambda details: tools.create_calendar_event(
@@ -227,18 +241,22 @@ def _build_dispatch_table(cfg: dict, confirm=None) -> dict:
         ),
         "gmail_search": lambda query: tools.gmail_search(query, cfg),
         "notion_search": lambda query: tools.notion_search(query, cfg),
+        "add_vault_note": lambda note, fact: tools.add_vault_note(
+            note, fact, cfg, confirm=confirm_fn
+        ),
+        "reset_memory": lambda: _reset_memory_tool(reset_memory),
     }
 
 
-def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None) -> str:
+def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None, reset_memory=None) -> str:
     """Send transcribed text through the tool-calling loop, return the
     model's final natural-language answer.
 
     `confirm` is a callable(message: str) -> bool used by any tool with a
-    real side effect (currently create_calendar_event/delete_calendar_event).
-    Defaults to a blocking console y/n if not given; main.py passes the
-    overlay's UiBridge.confirm so the real app asks via a clickable button
-    instead.
+    real side effect (currently create_calendar_event/delete_calendar_event/
+    delete_file/rename_file/move_file/add_vault_note). Defaults to a
+    blocking console y/n if not given; main.py passes the overlay's
+    UiBridge.confirm so the real app asks via a clickable button instead.
 
     `on_tool` is an optional callable(tool_name: str) fired just before each
     tool runs, so the UI can say what it's working on. Worth having because
@@ -251,15 +269,52 @@ def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None) -> str:
     against. Never includes tool-call/tool-result messages - only the plain
     text exchange - so a follow-up needing fresh data still triggers a real
     tool call instead of reasoning over a stale result.
+
+    `reset_memory` is an optional zero-arg callable (main.py passes
+    ConversationMemory.clear) that the reset_memory tool fires - see
+    tools.RESET_MEMORY_SCHEMA.
     """
-    client = ollama.Client(host=cfg["llm"]["ollama_url"])
+    # ollama.Client defaults to timeout=None, which httpx treats as NO
+    # timeout at all - a stalled Ollama request then blocks forever with no
+    # error. Caught live: "what do you know about me" hung the real app for
+    # over a minute with the process at near-zero CPU and no subprocess
+    # running, so nothing was actually working - it was just stuck with no
+    # way out. See docs/BUGS.md.
+    client = ollama.Client(host=cfg["llm"]["ollama_url"], timeout=cfg["llm"]["request_timeout_seconds"])
     model = cfg["llm"]["model"]
+    # Without this, Ollama silently runs the model at its own runtime default
+    # (measured at 4096 tokens on this install, not the model's real 32k-40k
+    # max) - confirmed via a live /api/ps check, not assumed. Raising it costs
+    # nothing per-request once loaded (prefill/decode speed measured flat
+    # across 4096-32768); the only cost is a one-time ~8-12s reload whenever
+    # this value changes, which happens at startup, not mid-session.
+    num_ctx = cfg["llm"]["num_ctx"]
+    # Keeps the model resident in VRAM between utterances. THE single biggest
+    # latency lever measured on this rig: a warm call is ~0.3s, a cold one
+    # pays ~6.5s to load the model first (measured, and flat across every
+    # num_ctx tried - so shrinking the context window does NOT help here).
+    # Ollama's default unloads an idle model after a few minutes, which is
+    # exactly wrong for a push-to-talk assistant used in bursts: every "first
+    # question after a break" paid full load cost. See docs/BUGS.md.
+    keep_alive = cfg["llm"]["keep_alive"]
     schemas = tools.build_tool_schemas(cfg)
     base_confirm = confirm or tools.DEFAULT_CONFIRM
 
     messages = [{"role": "system", "content": _SYSTEM_PROMPT}]
     if history:
         messages.extend(history)
+    # Retrieval happens here, as plain arithmetic, BEFORE the model is ever
+    # called - not as a tool the model has to decide to call. That's the
+    # whole reason this beats a "roadmap + fetch" pattern: no extra LLM
+    # round trip, and no tool-selection step for a small model to get wrong.
+    # See vault.retrieve()'s docstring and docs/BUGS.md for the live
+    # comparison that motivated this.
+    vault_note = vault.retrieve(text, cfg)
+    if vault_note:
+        messages.append({
+            "role": "system",
+            "content": f"Relevant memory from the user's personal notes:\n{vault_note}",
+        })
     messages.append({"role": "user", "content": text})
 
     known_tool_names = {schema["function"]["name"] for schema in schemas}
@@ -272,7 +327,10 @@ def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None) -> str:
         # unacceptable for a "processing" blip meant to feel like ~1-2s.
         # Harmless no-op on models without a thinking mode (e.g. qwen2.5),
         # confirmed live rather than assumed.
-        response = client.chat(model=model, messages=messages, tools=schemas, think=False)
+        response = client.chat(
+            model=model, messages=messages, tools=schemas, think=False,
+            options={"num_ctx": num_ctx}, keep_alive=keep_alive,
+        )
         calls = response["message"].get("tool_calls")
         if not calls:
             pseudo_call = _parse_pseudo_tool_call(
@@ -320,7 +378,7 @@ def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None) -> str:
             # position. It's just a dict of lambdas - cheap enough that
             # sharing one mutable confirm across calls isn't worth the
             # statefulness.
-            dispatch = _build_dispatch_table(cfg, call_confirm)
+            dispatch = _build_dispatch_table(cfg, call_confirm, reset_memory)
 
             fn = dispatch.get(name)
             if fn is None:
@@ -338,4 +396,7 @@ def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None) -> str:
     # version did unconditionally, kept here as the loop's backstop so this
     # function always returns something speakable.
     log.warning("Hit MAX_TOOL_ROUNDS (%s) - forcing a final answer", MAX_TOOL_ROUNDS)
-    return _content_of(client.chat(model=model, messages=messages, think=False))
+    return _content_of(client.chat(
+        model=model, messages=messages, think=False,
+        options={"num_ctx": num_ctx}, keep_alive=keep_alive,
+    ))

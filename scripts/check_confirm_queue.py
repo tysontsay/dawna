@@ -56,11 +56,20 @@ class FakeClient:
     def __call__(self, *_a, **_kw):   # stands in for ollama.Client(host=...)
         return self
 
-    def chat(self, model, messages, tools=None):
+    def chat(self, model, messages, tools=None, think=None, options=None, keep_alive=None):
         self.calls_seen.append({"had_tools": tools is not None})
         if not self.script:
             return {"message": {"content": "(script exhausted)"}}
         return self.script.pop(0)
+
+    def embed(self, model, input, keep_alive=None):
+        # Only reached if a test's cfg points memory.vault.folder at a real,
+        # non-empty vault - vault.retrieve() short-circuits to None before
+        # embedding anything if the folder is missing or has no indexed
+        # notes, which is the isolation this script relies on below. Present
+        # anyway so a future test that DOES want vault content doesn't have
+        # to rediscover this the same way this one did.
+        return {"embeddings": [[0.0] * 768]}
 
 
 def main() -> int:
@@ -70,6 +79,14 @@ def main() -> int:
         managed = Path(tmp).resolve() / "managed"
         managed.mkdir(parents=True)
         cfg["tools"]["manage_files"] = {"roots": [str(managed)]}
+        # Redirected to an empty temp folder, same reason as manage_files
+        # above: without this, llm.run() -> vault.retrieve() would read the
+        # REAL memory vault (a real folder on this machine, not a fixture),
+        # which is both wrong test isolation and pointless network chatter
+        # for a script that's supposed to run with no GPU/model/network. An
+        # empty folder means retrieve() short-circuits to None before ever
+        # touching FakeClient.embed().
+        cfg["memory"]["vault"] = {"folder": str(Path(tmp).resolve() / "vault")}
 
         targets = []
         for i in range(5):

@@ -35,6 +35,11 @@ I'm a junior developer building this to learn agentic tool-calling patterns, not
 ## Hardware / Environment
 
 - Windows machine, dual-GPU: RTX 3060 (12GB VRAM, UUID `GPU-3c8507f4-5815-784c-0060-0e03133b2ed8`), dedicated to AI/compute workloads (whisper, Ollama) + RTX 3060 Ti (8GB VRAM, UUID `GPU-2154c0cc-effb-e8bd-512c-7c3bb00b8d07`) driving the display, never touched by this app. Pinning is done via `CUDA_VISIBLE_DEVICES` set to the compute card's UUID (see `config/default_config.json`), immune to index reordering.
+- **Ollama is pinned separately, and NOT by anything in this repo.** `config/default_config.json` only pins *this app's* whisper process; Ollama is a separate service with its own environment. It was unpinned until 2026-08-18 (choosing a card by free-VRAM heuristic, i.e. it *could* have used the display card). Fixed with two **Windows user-level environment variables**:
+  - `CUDA_VISIBLE_DEVICES=GPU-3c8507f4-5815-784c-0060-0e03133b2ed8`
+  - `OLLAMA_VULKAN=0` — **required**: Ollama's Vulkan backend ignores `CUDA_VISIBLE_DEVICES`, and setting only the first one actually pushed a model *onto the display card* via Vulkan. See docs/BUGS.md.
+  These live outside version control, so a new machine/user/environment needs them set again and nothing in the code will warn you. Verify with `ollama`'s server log: it should list exactly one `inference compute` device (the 3060) and `OLLAMA_VULKAN:false`.
+- **Restarting Ollama:** unload models first (`curl .../api/generate -d '{"model":"...","keep_alive":0}'`), wait for `/api/ps` to empty, *then* stop it. Killing `ollama.exe` directly orphans its `llama-server.exe` children, which keep holding VRAM invisibly — this is how ~4.5GB went missing for a day. See docs/BUGS.md.
 - Ollama installed and running locally (`http://localhost:11434`)
 - Python is the primary language for this project
 
@@ -138,7 +143,7 @@ This project is being built incrementally. **Do not jump ahead to a later phase'
     speech (still needs Tyson holding the key and talking) — see docs/CODEBASE.md.
   - **Short-term conversation memory — built, one real bug found and partially fixed.**
     `src/assistant/memory.py`'s `ConversationMemory` keeps a rolling window of the last
-    `max_turns` (config default 12) `(user_text, assistant_text)` pairs — never raw
+    `max_turns` (config default 30, raised from 12 on 2026-08-17 — see below) `(user_text, assistant_text)` pairs — never raw
     tool-call/tool-result messages — and expires the whole buffer after
     `idle_timeout_seconds` (config default 600 = 10 min) of no hotkey use. Wired into
     `llm.run()` via a new `history` param and into `main.py`'s `_handle_utterance()`;
@@ -164,6 +169,91 @@ This project is being built incrementally. **Do not jump ahead to a later phase'
       `_SYSTEM_PROMPT` fix holds through the real hotkey/UI path (only measured directly
       against Ollama so far), and a decision on whether the plain-rephrase gap needs a
       structural fix (not just prompt wording) before this item is checked off.
+  - **Context window fix — done, verified.** `llm.py`'s `ollama.chat()` calls never set
+    `num_ctx`, so Ollama silently ran the model at its own runtime default of 4096 tokens —
+    not the model's real 32k/40k max — confirmed live via `/api/ps`, not assumed. Now
+    explicitly set to 16384 (`config` → `llm.num_ctx`), which is what let `max_turns` above
+    move from 12 to 30: measured cost of that jump was ~0.2s of extra prefill time (0.16s→
+    0.35s, warm), and raising `num_ctx` itself measured as a one-time ~8-12s reload with flat
+    per-request speed afterward, not a recurring cost. See docs/BUGS.md.
+  - **Persistent memory vault — built and verified live, 2026-08-17.** `src/assistant/vault.py`
+    adds a second, durable memory on top of the short-term one above: a folder of markdown
+    notes (an Obsidian vault, `memory.vault.folder`, default `C:\Users\tyson\Dawna Memory
+    Vault`) that Dawna reads from on every turn and writes to only when explicitly asked.
+    Retrieval is embedding-based (`nomic-embed-text`, a new ~274MB dependency) rather than a
+    model-driven fetch — chosen after live-testing a "roadmap + fetch" pattern that measured
+    4-5x slower and caused the model to call the wrong tool entirely (`notion_search` instead
+    of the intended fetch tool), the same tool-misrouting class as `open_app`/`drive_search`.
+    See docs/CODEBASE.md for the full mechanism and docs/BUGS.md for both live numbers.
+    - Writes go through the new confirm-gated `add_vault_note` tool, and are append-only —
+      never an overwrite — so a wrong or garbled write can't destroy existing content.
+    - New `reset_memory` tool (spoken "forget this conversation") clears only the short-term
+      `ConversationMemory`, never the vault — verified directly, not yet by real voice.
+    - **Verified:** index build + real embedding vectors, retrieval correctness against real
+      (not synthetic) content, the write path making a new fact retrievable in the same
+      session without a restart, and the real `llm.run()` path end-to-end (correct answer,
+      latency close to the no-vault baseline). `min_similarity` was tuned against real
+      measured scores (0.5 → 0.42), not guessed — see docs/BUGS.md, and expect it to need
+      revisiting as more, more varied notes accumulate.
+    - **First live voice attempt found a real bug, now fixed:** "what do you know about me"
+      hung the real running app for over a minute with no error and no way out. Root cause:
+      `ollama.Client()` defaults to no request timeout at all (confirmed in the `ollama`
+      package's own source, not assumed), so a stalled Ollama request blocked forever —
+      pre-existing since Phase 2's `llm.py`, but `vault.py` doubled the exposure by adding
+      an unbounded network call on every turn. Fixed with `config` → `llm.request_timeout_seconds`
+      (90s), applied to every `ollama.Client()` call; verified the timeout itself actually
+      fires (`httpx.ConnectTimeout` at the configured time, not a hang) and that a normal
+      run of the same query succeeds correctly (24.45s). The original stall itself was not
+      reproduced on demand, so it's confirmed fixed against *this failure mode*, not proven
+      to have been the exact cause that one time. See docs/BUGS.md.
+    - **Still not yet verified:** a clean, successful live-voice round-trip through the real
+      hotkey/UI path (the first attempt hung, per above); a note hand-edited in Obsidian
+      while Dawna is running is not picked up until the next sync (no live file-watcher, by
+      design for this pass).
+
+  - **Runtime optimization pass — done, 2026-08-18.** Tyson reported responses taking too
+    long. Profiled stage by stage: the slowness was **model loading, not the model** —
+    steady-state warm calls measured ~0.3s, but cold loads cost ~6.5s and were happening
+    constantly. Three causes: no `keep_alive` (so Ollama unloaded idle models between
+    bursts — the biggest lever), whisper lazy-loading on first transcription (2.52s), and
+    an **orphaned `qwen2.5:7b-instruct` `llama-server.exe` holding ~4.5GB of VRAM** since
+    the model upgrade, invisible to `/api/ps`, keeping GPU 0 at 98% full.
+    - Fixed: `llm.keep_alive` ("2h") applied to every Ollama client incl. `vault.py`'s
+      embedder, plus `main.py::_warm_up()` (daemon thread) to pay whisper + LLM load at
+      startup instead of on the first utterance.
+    - **Measured:** "what do you know about me" 24.45s → 1.78s; a cold session's first
+      question 12.57s vs 1.90-3.70s warm.
+    - **Still open:** the orphaned process needs a manual kill (Ollama's own unload API
+      can't reclaim it — confirmed live). Until then GPU 0 stays ~98% and eviction
+      pressure remains. Note `echo-type` also loads whisper onto the same card when
+      running; its contribution is unmeasured. Full writeup in docs/BUGS.md.
+    - **Note for future model changes:** `num_ctx` is *not* a latency lever — load time
+      measured flat across 16384/8192/4096. Don't shrink it hoping for speed.
+  - **`split_screen` tool — built and verified live (directly, not yet via voice), 2026-08-18.**
+    Snaps two apps to the left/right halves of the screen, launching either one first via the
+    existing `open_app` allowlist if it isn't already running. No confirmation gate — Tyson's
+    call: moving/resizing a window is fully reversible and touches nothing outside the current
+    session, closer to `open_app` than to a calendar/file write. All window work is ctypes calls
+    into `user32`/`dwmapi` (no new dependency, no shelling out) — see docs/CODEBASE.md's
+    "split_screen" section for the full mechanism.
+    - **Two real bugs found live while building it, both fixed:** Calculator's visible window
+      belongs to a shared host process (`ApplicationFrameHost.exe`), not the app's own process
+      (`CalculatorApp.exe`) — a legacy-UWP hosting quirk, fixed by checking one level into child
+      windows. And `explorer.exe` also owns the desktop icon layer ("Program Manager") and
+      taskbar, which — being visible, titled, and full-screen — nearly got selected and resized
+      as "explorer's window"; fixed by excluding known shell window classes. Windows happened to
+      silently ignore the resize attempt on Program Manager during testing, but that was never a
+      guarantee, so the exclusion is a real fix, not a hardening pass on something already safe.
+    - **Also fixed:** the `calculator` and `vscode` entries in `open_app`'s config had no
+      explicit `process` field, which is what let the above bugs surface — `calculator`'s
+      launcher (`calc.exe`) is itself a transient stub, and `vscode`'s command is a `.cmd`
+      script, so neither name could be inferred from the command path. Same fix shape as the
+      GitHub Desktop stub bug (docs/BUGS.md): name the real process explicitly.
+    - **Verified live:** calculator+explorer and chrome+vscode, with window rects read back
+      independently after each run (not just trusting the tool's own return string) to confirm
+      they land exactly on the work-area halves.
+    - **Not yet verified:** through the real `llm.run()` tool-calling path with a spoken
+      request, or against a genuine multi-window app (both test apps only had one window open).
 
 ## Explicitly not doing
 

@@ -19,6 +19,8 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
+from . import vault
+
 log = logging.getLogger(__name__)
 
 
@@ -164,6 +166,7 @@ CONFIRM_REQUIRED = frozenset({
     "move_file",
     "rename_file",
     "delete_file",
+    "add_vault_note",
 })
 
 
@@ -182,6 +185,8 @@ CONFIRM_REQUIRED = frozenset({
 ACTION_TOOLS = CONFIRM_REQUIRED | frozenset({
     "open_app",
     "open_file",
+    "reset_memory",
+    "split_screen",
 })
 
 
@@ -686,7 +691,15 @@ def _normalize_open_command(entry) -> tuple[list[str], str | None]:
     return command, process
 
 
-def open_app(name: str, cfg: dict) -> str:
+def _resolve_app_entry(name: str, cfg: dict) -> tuple[str, list[str], str | None] | None:
+    """Resolve a spoken app name against the open_app allowlist, or None if
+    it doesn't match unambiguously.
+
+    Pulled out of open_app() so split_screen() can resolve app names exactly
+    the same way - two separate copies of "look it up, then try an
+    unambiguous prefix match" is exactly the kind of thing that quietly
+    drifts apart after one of them gets tweaked.
+    """
     allowlist = cfg["tools"]["open_app"]
     known = app_names(cfg)
     requested = name.lower().strip()
@@ -703,9 +716,17 @@ def open_app(name: str, cfg: dict) -> str:
             requested = candidates[0]
             command = allowlist[requested]
         else:
-            return f"Unknown app {name!r}. Known apps: {', '.join(known)}"
+            return None
 
     command, process = _normalize_open_command(command)
+    return requested, command, process
+
+
+def open_app(name: str, cfg: dict) -> str:
+    resolved = _resolve_app_entry(name, cfg)
+    if resolved is None:
+        return f"Unknown app {name!r}. Known apps: {', '.join(app_names(cfg))}"
+    requested, command, process = resolved
 
     # No shell=True: the model's text is never interpreted by a shell. It can
     # only ever pick a key, and we run that key's pre-written command.
@@ -787,6 +808,345 @@ def build_open_app_schema(cfg: dict) -> dict:
                     },
                 },
                 "required": ["name"],
+            },
+        },
+    }
+
+
+# --- split_screen: Win32 window enumeration/positioning --------------------
+#
+# All via ctypes, same reasoning as _process_running above: no new
+# dependency (pywin32 was the obvious alternative), and no shelling out to a
+# command this project deliberately doesn't have (run_shell_command was
+# dropped - see CLAUDE.md Safety Rules).
+#
+# Explicit argtypes/restype are declared for every user32/dwmapi call used
+# here. ctypes' default type-guessing for pointer-sized (HWND) arguments is
+# not reliable on 64-bit Windows - a wrong guess doesn't raise, it just
+# corrupts the call, which is a worse failure mode than a normal exception.
+# _process_running above gets away without this because it only passes
+# small integers and structures, never a raw HWND.
+
+_user32 = ctypes.windll.user32
+_dwmapi = ctypes.windll.dwmapi
+
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+_user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+_user32.EnumWindows.restype = wintypes.BOOL
+_user32.EnumChildWindows.argtypes = [wintypes.HWND, _WNDENUMPROC, wintypes.LPARAM]
+_user32.EnumChildWindows.restype = wintypes.BOOL
+_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.IsWindowVisible.restype = wintypes.BOOL
+_user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+_user32.GetWindowTextLengthW.restype = ctypes.c_int
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_user32.GetWindowRect.restype = wintypes.BOOL
+_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.ShowWindow.restype = wintypes.BOOL
+_user32.SetWindowPos.argtypes = [
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, wintypes.UINT,
+]
+_user32.SetWindowPos.restype = wintypes.BOOL
+_user32.SystemParametersInfoW.argtypes = [
+    wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT,
+]
+_user32.SystemParametersInfoW.restype = wintypes.BOOL
+
+_dwmapi.DwmGetWindowAttribute.argtypes = [
+    wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+]
+_dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long  # HRESULT
+
+_DWMWA_CLOAKED = 14
+_SPI_GETWORKAREA = 0x0030
+_SW_RESTORE = 9
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+
+
+def _process_pids(image_name: str) -> list[int]:
+    """PIDs of every running process with this executable name.
+
+    Same Toolhelp32 snapshot walk as _process_running, extended to collect
+    every matching PID instead of stopping at the first. An app can be
+    multi-process under one exe name (Chrome's renderer subprocesses, for
+    example), so split_screen needs the full set to find the one that owns
+    the actual UI window.
+    """
+    wanted = image_name.lower()
+    if not wanted.endswith(".exe"):
+        wanted += ".exe"
+
+    pids: list[int] = []
+    snapshot = None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snapshot == INVALID_HANDLE_VALUE:
+            return pids
+
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.lower() == wanted:
+                pids.append(entry.th32ProcessID)
+            ok = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        return pids
+    except Exception:
+        log.exception("Could not enumerate processes to find PIDs for %s", image_name)
+        return pids
+    finally:
+        if snapshot not in (None, INVALID_HANDLE_VALUE):
+            ctypes.windll.kernel32.CloseHandle(snapshot)
+
+
+def _is_window_cloaked(hwnd) -> bool:
+    """True for a DWM-cloaked window: visible per IsWindowVisible, but not
+    actually shown on any monitor (e.g. a UWP app - Spotify, Notion - parked
+    on another virtual desktop). Without this check, a titled cloaked window
+    can outrank the real one in _find_main_window's area comparison, and
+    split_screen ends up carefully positioning a window nobody can see while
+    the visible one never moves.
+    """
+    cloaked = wintypes.DWORD(0)
+    hr = _dwmapi.DwmGetWindowAttribute(
+        hwnd, _DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+    )
+    return hr == 0 and cloaked.value != 0
+
+
+# Window classes that must never be treated as "the app's window", no matter
+# how large or how well their PID matches - found live while testing
+# split_screen against explorer.exe: its process also owns the desktop icon
+# layer ("Program Manager", class Progman) and the taskbar, and Progman is
+# VISIBLE, TITLED, and full-screen - it out-sized every other candidate and
+# got picked as "explorer's window". SetWindowPos on it happened to be
+# silently ignored by Windows this time (its rect never actually moved), but
+# nothing guarantees that holds on every Windows build, and the failure mode
+# if it didn't - the desktop icon layer resized to a quarter of the screen -
+# is exactly the kind of thing this project's Safety Rules exist to prevent.
+# Excluding by class is what actually fixes it: PID/title/size all looked
+# like a legitimate match, so nothing else here would have caught this.
+_EXCLUDED_WINDOW_CLASSES = frozenset({
+    "Progman",                 # desktop icon layer / "Program Manager"
+    "WorkerW",                 # wallpaper host window(s), also explorer.exe
+    "Shell_TrayWnd",           # the taskbar
+    "Shell_SecondaryTrayWnd",  # a taskbar on a secondary monitor
+})
+
+_user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetClassNameW.restype = ctypes.c_int
+
+
+def _window_class(hwnd) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    _user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def _window_pid(hwnd) -> int:
+    pid = wintypes.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def _hosts_pid(hwnd, pids: set) -> bool:
+    """True if `hwnd` itself, or one of its immediate child windows, is
+    owned by one of `pids`.
+
+    Needed for legacy UWP apps - confirmed live with Calculator. Its visible
+    top-level window belongs to a shared host process, ApplicationFrameHost
+    .exe, not CalculatorApp.exe (the process split_screen actually launches
+    and watches via the open_app allowlist) - the app's own process owns
+    only a child window inside that host frame. Checking one level of
+    children catches this without hardcoding "ApplicationFrameHost.exe" by
+    name, so it also covers any other app using the same hosting pattern.
+    Positioning the TOP-LEVEL hwnd is still correct either way - it's what's
+    actually on screen; the child window has no independent position.
+    """
+    if _window_pid(hwnd) in pids:
+        return True
+
+    found = False
+
+    def _child_callback(child_hwnd, _lparam):
+        nonlocal found
+        if _window_pid(child_hwnd) in pids:
+            found = True
+            return False  # match found, stop enumerating children
+        return True
+
+    _user32.EnumChildWindows(hwnd, _WNDENUMPROC(_child_callback), 0)
+    return found
+
+
+def _find_main_window(pids: set):
+    """The largest visible, titled, uncloaked top-level window owned (or
+    hosted, see _hosts_pid) by one of `pids`, or None if there isn't one.
+
+    "Largest" is a simple heuristic, not a guarantee: it's what lets this
+    pick the real app window over a stray small/utility window when a
+    multi-process app has several windows across the matched PIDs.
+    """
+    best_hwnd = None
+    best_area = -1
+
+    def _callback(hwnd, _lparam):
+        nonlocal best_hwnd, best_area
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        if _user32.GetWindowTextLengthW(hwnd) == 0:
+            return True
+        if not _hosts_pid(hwnd, pids):
+            return True
+        if _window_class(hwnd) in _EXCLUDED_WINDOW_CLASSES:
+            return True
+        if _is_window_cloaked(hwnd):
+            return True
+        rect = wintypes.RECT()
+        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return True
+        area = (rect.right - rect.left) * (rect.bottom - rect.top)
+        if area > best_area:
+            best_area = area
+            best_hwnd = hwnd
+        return True
+
+    _user32.EnumWindows(_WNDENUMPROC(_callback), 0)
+    return best_hwnd
+
+
+def _get_work_area() -> tuple[int, int, int, int]:
+    """Primary monitor's work area (the full screen minus the taskbar), as
+    (left, top, right, bottom). Only the primary monitor, matching this
+    machine's single-display setup (see CLAUDE.md Hardware/Environment)."""
+    rect = wintypes.RECT()
+    _user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(rect), 0)
+    return rect.left, rect.top, rect.right, rect.bottom
+
+
+def _snap_window(hwnd, x: int, y: int, width: int, height: int) -> None:
+    """Restore (un-maximize/un-minimize) then move+resize a window.
+
+    The restore step matters: SetWindowPos on a still-maximized window is
+    largely ignored by Windows, which keeps redrawing it maximized. NOACTIVATE
+    keeps this from stealing focus from whatever the user was doing - the
+    same reasoning as the overlay's own never-takes-focus design.
+    """
+    _user32.ShowWindow(hwnd, _SW_RESTORE)
+    _user32.SetWindowPos(hwnd, None, x, y, width, height, _SWP_NOZORDER | _SWP_NOACTIVATE)
+
+
+def _ensure_app_running(command: list[str], process: str | None) -> str | None:
+    """Launch `command` if `process` isn't already running, and wait for it
+    to appear. Returns None on success, or an error string on failure.
+
+    A smaller sibling of open_app()'s launch logic: split_screen only needs
+    the yes/no outcome, not open_app's richer "opened" vs "already running"
+    wording, so this doesn't reuse open_app() itself.
+    """
+    if process and _process_running(process):
+        return None
+    try:
+        subprocess.Popen(command)
+    except OSError as exc:
+        return f"could not start it: {exc}"
+    if process is None:
+        time.sleep(OPEN_APP_SETTLE_SECONDS)
+        return None
+    if _wait_for_process(process):
+        return None
+    return "the launch command ran but the app's process never appeared"
+
+
+def split_screen(left: str, right: str, cfg: dict) -> str:
+    """Snap two apps to the left and right halves of the screen, launching
+    either one first if it isn't already running.
+
+    Resolves both names through the same open_app allowlist open_app() uses
+    (_resolve_app_entry), so this can never act on an arbitrary process name
+    the model happens to type - only ever an app already vetted for
+    open_app.
+    """
+    resolved_sides = []
+    for name in (left, right):
+        resolved = _resolve_app_entry(name, cfg)
+        if resolved is None:
+            return f"Unknown app {name!r}. Known apps: {', '.join(app_names(cfg))}"
+        resolved_sides.append(resolved)
+
+    (left_name, left_command, left_process), (right_name, right_command, right_process) = resolved_sides
+
+    if left_name == right_name:
+        return f"Both sides resolved to the same app ({left_name!r}) - pick two different apps."
+
+    hwnds = []
+    for requested, command, process in resolved_sides:
+        if process is None:
+            return (
+                f"Can't split-screen {requested!r}: its open_app config entry "
+                "has no process name to find its window by."
+            )
+        error = _ensure_app_running(command, process)
+        if error:
+            return f"Could not open {requested} for split screen: {error}"
+
+        pids = set(_process_pids(process))
+        hwnd = _find_main_window(pids)
+        if hwnd is None:
+            return f"{requested} is running, but no visible window was found to position."
+        hwnds.append(hwnd)
+
+    wa_left, wa_top, wa_right, wa_bottom = _get_work_area()
+    half_width = (wa_right - wa_left) // 2
+    height = wa_bottom - wa_top
+
+    _snap_window(hwnds[0], wa_left, wa_top, half_width, height)
+    _snap_window(hwnds[1], wa_left + half_width, wa_top, wa_right - wa_left - half_width, height)
+
+    return f"Split the screen: {left_name} on the left, {right_name} on the right."
+
+
+def build_split_screen_schema(cfg: dict) -> dict:
+    """Built from config, same reasoning as build_open_app_schema: the list
+    of apps the model is told about can never drift from what's actually
+    allowlisted."""
+    apps = ", ".join(app_names(cfg))
+    return {
+        "type": "function",
+        "function": {
+            "name": "split_screen",
+            "description": (
+                "Arrange two applications side by side on screen at once, "
+                "one on the left half and one on the right half. Launches "
+                "either app first if it isn't already open."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "left": {
+                        "type": "string",
+                        "description": (
+                            "The app to put on the LEFT half, copied exactly "
+                            "as the user said it. Do NOT substitute a "
+                            f"different app. Currently installed apps are: {apps}"
+                        ),
+                    },
+                    "right": {
+                        "type": "string",
+                        "description": (
+                            "The app to put on the RIGHT half, copied exactly "
+                            "as the user said it. Do NOT substitute a "
+                            f"different app. Currently installed apps are: {apps}"
+                        ),
+                    },
+                },
+                "required": ["left", "right"],
             },
         },
     }
@@ -1300,6 +1660,78 @@ NOTION_SEARCH_SCHEMA = {
 }
 
 
+def add_vault_note(note: str, fact: str, cfg: dict, confirm=DEFAULT_CONFIRM) -> str:
+    """Append one fact to the persistent memory vault (src/assistant/vault.py)
+    - gated by confirmation because a wrong or garbled fact becoming trusted
+    memory later is the real risk here, not the write itself (which is
+    already append-only and contained to the vault folder - see
+    vault.add_note). Re-syncs the vault index immediately after writing so
+    the new fact is retrievable in this same session, not only after the
+    next restart.
+    """
+    if not confirm(f"Add to the memory vault ({note}): {fact!r}"):
+        return "Cancelled - the user did not confirm adding this to the memory vault."
+
+    result = vault.add_note(note, fact, cfg)
+    vault.sync_index(cfg)
+    return result
+
+
+ADD_VAULT_NOTE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "add_vault_note",
+        "description": (
+            "Save a fact to the user's persistent memory vault, for future "
+            "sessions to recall. ONLY use this when the user explicitly asks "
+            "to remember, save, or add something to memory - never "
+            "automatically as a side effect of an ordinary conversation. "
+            "Asks the user to confirm before writing."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "note": {
+                    "type": "string",
+                    "description": (
+                        "Which note this belongs to, e.g. \"tyson\" or "
+                        "\"coffee-preferences\" - short, topic-like, no file "
+                        "extension needed"
+                    ),
+                },
+                "fact": {
+                    "type": "string",
+                    "description": "The fact to remember, as one clear sentence",
+                },
+            },
+            "required": ["note", "fact"],
+        },
+    },
+}
+
+
+# reset_memory has no paired function here, unlike every other tool in this
+# file: what it actually does is clear the running ConversationMemory
+# instance, which lives only in main.py's closure, not anything derivable
+# from cfg. llm.py's dispatch table wires this schema straight to the
+# `reset_memory` callable injected into llm.run() (same injection pattern as
+# `confirm`), so the schema still lives here with every other tool - only
+# the implementation doesn't.
+RESET_MEMORY_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "reset_memory",
+        "description": (
+            "Clear the assistant's short-term conversation memory - what it "
+            "remembers from earlier in this session. Use this when the user "
+            "asks to forget the conversation, start fresh, or clear memory. "
+            "Does NOT affect the persistent memory vault."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+
 def build_tool_schemas(cfg: dict) -> list[dict]:
     """Every tool schema, ready to pass to Ollama's `tools` parameter."""
     return [
@@ -1310,10 +1742,13 @@ def build_tool_schemas(cfg: dict) -> list[dict]:
         RENAME_FILE_SCHEMA,
         MOVE_FILE_SCHEMA,
         build_open_app_schema(cfg),
+        build_split_screen_schema(cfg),
         WEB_SEARCH_SCHEMA,
         CALENDAR_EVENTS_SCHEMA,
         CREATE_CALENDAR_EVENT_SCHEMA,
         DELETE_CALENDAR_EVENT_SCHEMA,
         GMAIL_SEARCH_SCHEMA,
         NOTION_SEARCH_SCHEMA,
+        ADD_VAULT_NOTE_SCHEMA,
+        RESET_MEMORY_SCHEMA,
     ]

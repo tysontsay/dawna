@@ -15,11 +15,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-import ollama  # noqa: E402
 from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from assistant import gpu, llm, memory, tools, vault, voice_confirm  # noqa: E402
+from assistant import gpu, llm, memory, ollama_client, tools, vault, voice_confirm  # noqa: E402
 from assistant.audio import Recorder  # noqa: E402
 from assistant.config import load_config  # noqa: E402
 from assistant.hotkeys import HotkeyManager  # noqa: E402
@@ -80,9 +79,9 @@ def _warm_up(transcriber: Transcriber, cfg: dict) -> None:
     try:
         # A trivial prompt with no tools - the point is only to get the
         # weights resident, and llm.run()'s keep_alive then holds them there.
-        client = ollama.Client(
-            host=cfg["llm"]["ollama_url"], timeout=cfg["llm"]["request_timeout_seconds"]
-        )
+        # Shared client (see ollama_client.py) - this also primes the cache,
+        # so the first real utterance doesn't pay the ~0.25s construction.
+        client = ollama_client.get_client(cfg)
         client.chat(
             model=cfg["llm"]["model"],
             messages=[{"role": "user", "content": "hi"}],
@@ -145,6 +144,11 @@ def main() -> None:
     )
     transcriber = Transcriber(cfg)
     conversation = memory.ConversationMemory(cfg)
+    # Regenerate Dawna's own capabilities note from the real tool registry,
+    # BEFORE sync_index below, so the rewritten note gets embedded in the same
+    # pass. Keeps "what can you do?" grounded in the tools that actually
+    # exist instead of improvised - see vault.write_self_knowledge().
+    vault.write_self_knowledge(tools.build_tool_schemas(cfg), cfg)
     # One-time per startup: (re)embeds any vault note that's new or changed
     # since the last sync (checked by content hash, so an unchanged vault
     # costs a handful of hash comparisons, not a re-embed). See

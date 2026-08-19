@@ -23,7 +23,7 @@ import json
 import logging
 from pathlib import Path
 
-import ollama
+from . import ollama_client
 
 log = logging.getLogger(__name__)
 
@@ -76,11 +76,12 @@ def _save_index(cfg: dict, index: dict) -> None:
 
 
 def _embed(cfg: dict, text: str) -> list[float]:
-    # timeout set explicitly for the same reason llm.py's chat client sets
-    # one - ollama.Client defaults to no timeout at all, so a stalled
-    # request would otherwise block the whole pipeline forever (this call
-    # runs before the chat loop on every turn). See docs/BUGS.md.
-    client = ollama.Client(host=cfg["llm"]["ollama_url"], timeout=cfg["llm"]["request_timeout_seconds"])
+    # A SHARED client, not a fresh one per call: constructing an ollama.Client
+    # measured 0.254s on this rig - 84% of this function's total cost, paid on
+    # every single turn since retrieve() runs ahead of the chat call. See
+    # ollama_client.py for the numbers. It also carries the request timeout,
+    # without which a stalled request blocks forever (docs/BUGS.md).
+    client = ollama_client.get_client(cfg)
     # keep_alive for the same reason llm.py sets it: this call runs on EVERY
     # turn before the chat model is touched, so an evicted embedding model
     # adds its own reload delay to the front of every single utterance.
@@ -169,17 +170,91 @@ def retrieve(query: str, cfg: dict) -> str | None:
     return (folder / best_rel).read_text(encoding="utf-8")
 
 
+# The one note in the vault that Dawna writes herself, wholesale, every
+# startup. Everything else in the vault is Tyson's - hand-written in Obsidian
+# or appended one fact at a time through add_vault_note.
+SELF_KNOWLEDGE_NOTE = "dawna/capabilities.md"
+
+
+def write_self_knowledge(schemas: list[dict], cfg: dict) -> None:
+    """Regenerate the capabilities note from the REAL tool registry.
+
+    Exists because asked "what are your capabilities?" Dawna improvised a
+    plausible, ungrounded answer - and retrieved the note about *Tyson* to
+    answer a question about *herself*, since nothing about her existed in the
+    vault. Generating this from `tools.build_tool_schemas()` means the answer
+    can't drift from what she can actually do: add or remove a tool and this
+    note follows on the next startup. See docs/BUGS.md.
+
+    Takes `schemas` as an argument rather than importing tools: tools.py
+    already imports this module, so importing it back would be a circular
+    import. main.py has both and passes the schemas in.
+
+    This is the ONLY place the vault is overwritten rather than appended to -
+    it's derived data and must mirror the registry exactly, unlike a note
+    Tyson wrote. The path is hardcoded to SELF_KNOWLEDGE_NOTE so this can
+    never clobber anything else, and the file says so at the top.
+    """
+    folder = _vault_folder(cfg)
+    if folder is None:
+        return
+
+    lines = [
+        "# What Dawna Can Do",
+        "",
+        "<!-- AUTO-GENERATED from the tool registry on every startup.",
+        "     Do not hand-edit: your changes will be overwritten.",
+        "     To change what's here, add or remove a tool in tools.py. -->",
+        "",
+        "These are Dawna's real capabilities, tools, and abilities - what she",
+        "can and cannot do for the user. She has exactly these tools and no",
+        "others:",
+        "",
+    ]
+    for schema in schemas:
+        fn = schema["function"]
+        lines.append(f"- **{fn['name']}** - {fn.get('description', '').strip()}")
+    lines.append("")
+    lines.append(
+        "She cannot do anything outside this list. She has no spoken voice "
+        "output and no wake word - she is push-to-talk only."
+    )
+
+    path = folder / SELF_KNOWLEDGE_NOTE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _resolve_note_path(relative: str, cfg: dict) -> Path | None:
     """Contain a model-supplied note name to the vault folder - the same
     resolve()-then-is_relative_to() pattern tools._resolve_managed_path uses
-    for file management, closing '..'/symlink escapes the same way."""
+    for file management, closing '..'/symlink escapes the same way.
+
+    A BARE name (no folder in it) matches an existing note anywhere in the
+    vault before falling back to creating one at the top level. Without this,
+    add_vault_note("tyson", ...) created a second, competing tyson.md at the
+    root while the real note sat in people/ - and the duplicate then won
+    retrieval and produced wrong answers about the user. The model has no idea
+    how the vault is organised and shouldn't need to; matching by name is what
+    makes "remember this about me" land in the note that already exists.
+    See docs/BUGS.md.
+    """
     folder = _vault_folder(cfg)
     if folder is None:
         return None
 
-    cleaned = relative.strip().strip('"')
+    cleaned = relative.strip().strip('"').replace("\\", "/")
     if not cleaned.lower().endswith(".md"):
         cleaned += ".md"
+
+    # Bare name -> prefer an existing note with that stem, wherever it lives.
+    # Sorted for determinism: if two notes somehow share a stem, always pick
+    # the same one rather than whatever the filesystem happens to yield first.
+    if "/" not in cleaned:
+        stem = cleaned[:-3].lower()
+        for existing in sorted(folder.rglob("*.md")):
+            if existing.stem.lower() == stem:
+                return existing.resolve()
 
     try:
         candidate = (folder / cleaned).expanduser().resolve()

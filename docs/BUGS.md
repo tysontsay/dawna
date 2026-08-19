@@ -11,6 +11,169 @@ Newest first.
 
 ---
 
+## Four defects found by benchmarking the memory path — including one that opened File Explorer to answer a hardware question (2026-08-18)
+
+**Context:** Tyson asked for a runtime benchmark of every memory action so its
+capabilities weren't being guessed at. Timings came back fine (~1.3-2.2s); the
+benchmark's real value was that it checked *what actually happened*, not just
+how long it took, and four correctness defects fell out.
+
+### 1. She contradicted her own memory — a two-word collision
+
+Asked *"what kind of code style do I prefer?"*, Dawna answered **"I don't have
+access to your personal code style preferences"** while `people/tyson.md` —
+already retrieved and sitting in her context — said exactly what she prefers.
+She called `notion_search` instead, which also produced the run's **28.11s**
+worst case.
+
+**Root cause: two strings that referred to the same word.** `llm.run()`
+injected vault content as *"Relevant memory from the user's personal
+**notes**"*, while `_SYSTEM_PROMPT` said *"if the user's question is about the
+calendar, email, files, **notes**, apps ... you MUST call that tool"*. The
+memory announced itself using the exact word that ordered her to go call a
+tool, so she ignored what she'd been handed. The prompt clause was correct
+when written (it fixed the Phase 5 memory-suppression bug); the vault later
+introduced a second meaning for "notes" and nothing reconciled them.
+
+**Fix:** narrowed the clause to *"Notion pages"* so it names the real
+tool-backed source, reworded the injection to *"From your own memory, these
+facts about the user are true..."*, and added a counter-clause: remembered
+personal facts are true, answer from them, never call a tool to re-fetch one.
+Deliberately scoped to *personal facts* so it cannot weaken the hard-won
+instruction to re-call calendar/email/file tools for fresh data.
+
+**Verified:** `notion_search` 5/5 → **0/5**, correct answer 5/5, and the query
+went **2.10s → 0.71s** with the 28s outlier gone.
+
+### 2. Asking about the GPU launched File Explorer
+
+*"What GPU do I use for AI work?"* called `open_app(name="explorer")` **5/5
+times** — actually launching Explorer to answer a hardware question. A real
+side effect, not just wasted latency, and it predates the vault entirely.
+
+**Root cause:** `_SYSTEM_PROMPT`'s *"for ANY request to open an application,
+you MUST call open_app"* over-firing on the word "use". That instruction is
+itself a fix for a measured failure and was kept; it just had no upper bound.
+
+**Fix:** bounded it — `open_app` is only for an explicit request to open,
+launch, start, or run something; a question about what something *is*, or
+about hardware/settings/preferences, is never a request to open an app.
+**Verified:** spurious `open_app` 5/5 → 0/5, and real requests ("Open the
+calculator", "Launch Spotify please") still fire it 5/5. **0.86s, was 2.21s.**
+
+### 3. `add_vault_note` created a competing duplicate note
+
+`add_vault_note("tyson", ...)` wrote a **new root `tyson.md`** while the real
+note sat at `people/tyson.md`, because `_resolve_note_path` only ever joined
+the given name to the vault root. This was not cosmetic: the duplicate *won
+retrieval*, so a question about code style returned the wrong note's contents.
+Defect #1 was still reproducing after its own fix until this was cleared.
+
+**Fix:** a bare name (no folder) now matches an existing note anywhere in the
+vault by stem, case-insensitively, before falling back to creating one at the
+root. The model has no idea how the vault is organised and shouldn't need to.
+**Verified:** `"tyson"`, `"Tyson"`, `"people/tyson"` all resolve to
+`people/tyson.md`; a genuinely new name still creates a new note; no new files
+appear on write.
+
+### 4. Self-knowledge was improvised
+
+*"What are your capabilities?"* returned a plausible, ungrounded answer, and
+retrieved the note about **Tyson** (0.521) to answer a question about
+**herself** — nothing about Dawna existed in the vault.
+
+**Fix:** `vault.write_self_knowledge(schemas, cfg)` regenerates
+`dawna/capabilities.md` from the real tool registry at every startup, called
+from `main.py` just before `sync_index()`. Takes `schemas` as an argument
+because `tools.py` already imports `vault.py` and the reverse would be a
+circular import. It is the **only** file in the vault that gets overwritten
+rather than appended to — it's derived data — so the path is hardcoded and the
+file carries a "do not hand-edit" header.
+
+**Verified:** capability questions now retrieve `capabilities.md` over
+`tyson.md` (0.530 vs 0.521, 0.533 vs 0.465, 0.549 vs 0.367).
+
+### Threshold retuned again (and why it keeps moving)
+
+Adding `capabilities.md` changed the score distribution and pushed *"how do I
+make sourdough bread?"* to **0.428**, above the old 0.42 cutoff. Raised to
+**0.44**, measured: worst false positive 0.428 < 0.44 <= lowest true positive
+0.450, a **0.022** margin. That margin is narrow *because the vault has two
+notes*; this number should be re-measured as real notes accumulate rather than
+assumed to keep holding.
+
+---
+
+## Runtime pass 2: rebuilding the HTTP client on every call cost 0.25s per turn (2026-08-18)
+
+**Symptom:** `vault.retrieve()` measured a steady 0.30s, but an earlier probe
+had done the same embed via raw `urllib` in **0.03s**. A 10x gap doing
+identical work.
+
+**Investigation.** Both `llm.run()` and `vault._embed()` constructed a fresh
+`ollama.Client(...)` per call. Timed directly, 10 trials each:
+
+```
+fresh client per call   0.281s median
+one reused client       0.026s median   (10.8x)
+raw urllib              0.026s median   (so the ollama lib isn't the cost)
+client construction     0.254s median   <- 84% of the total, doing no work
+```
+
+`ollama.Client` builds an `httpx.Client` underneath, with all the
+connection-pool and transport setup that implies. The rest of `retrieve()` was
+already noise: `_load_index()` 0.001s, cosine similarity 0.000s — so the
+planned follow-up work to cache the index was dropped as unnecessary.
+
+**Fix:** `src/assistant/ollama_client.py`, an `lru_cache`d client keyed on
+(host, timeout). Keyed rather than a single global because config can name a
+different host (a fixture, a settings.json override) and silently returning a
+client pointed elsewhere would be a miserable bug to chase. `httpx.Client` is
+thread-safe, which matters because each utterance runs on its own worker
+thread alongside the startup warm-up.
+
+**Verified:** `vault.retrieve()` **0.302s → 0.028s**; `llm.run()`
+**1.16s → 0.581s**. The `llm.run()` gain is larger than the 0.254s saved by one
+client because it was constructing *two* per turn — its own, plus another
+inside `vault.retrieve()`. `check_confirm_queue.py`'s monkeypatch seam moved
+from `llm.ollama.Client` to `llm.ollama_client.get_client`.
+
+### Measured and rejected: flash attention
+
+`OLLAMA_FLASH_ATTENTION=1`, on a deliberately long prompt (full system prompt +
+16 tool schemas + 40 turns of history) so attention cost would show:
+
+```
+             decode tok/s    prefill tok/s
+off (base)       55.2           161804
+on               55.5           162968
+```
+
+Within noise, and wall-time variance got *worse* (max 1.43s → 2.43s).
+**Reverted** — recorded here so it isn't re-investigated, same as the flat
+`num_ctx` finding.
+
+### Measured, kept as-is: the second chat round
+
+A tool-using turn costs two model round trips. Timed separately: round 1
+(decide which tool) **0.57s**, round 2 (turn the raw tool result into a spoken
+sentence) **0.71s** — round 2 is **55%** of the total. Not removed: it is what
+makes a tool result speakable, and cutting it would trade answer quality for
+latency. The number is recorded because it bounds how fast a tool-using turn
+can ever be.
+
+**Net end-to-end, median of 5 trials:**
+
+| query | before | after | |
+|---|---|---|---|
+| "What is the capital of France?" | 1.33s | 0.41s | 3.3x |
+| "What kind of code style do I prefer?" | 2.10s | 0.71s | 3.0x |
+| "What GPU do I use for AI work?" | 2.21s | 0.86s | 2.6x |
+| "What are your capabilities?" | 1.77s | 0.91s | 2.0x |
+| "What do you know about Tyson?" | 1.47s | 1.23s | 1.2x |
+
+---
+
 ## Ollama was never GPU-pinned, and the obvious fix pushed a model ONTO the display card (2026-08-18)
 
 **Context:** Tyson asked to verify Ollama only ever uses the RTX 3060 (compute)

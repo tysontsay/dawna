@@ -12,9 +12,7 @@ import json
 import logging
 import re
 
-import ollama
-
-from . import tools, vault
+from . import ollama_client, tools, vault
 
 log = logging.getLogger(__name__)
 
@@ -93,6 +91,17 @@ _SYSTEM_PROMPT = (
     "open_app. NEVER state that an app is, or is not, installed on this "
     "computer without calling open_app first - you do not know what is "
     "installed until the tool tells you. "
+    # The clause above, on its own, over-fired badly: "What GPU do I use for
+    # AI work?" called open_app(name="explorer") 5/5 times, actually launching
+    # File Explorer to answer a hardware question. Found by benchmarking the
+    # memory path, and it predates the vault - a spurious launch is a real
+    # side effect, not just wasted latency. The instruction above is kept
+    # (it fixed a measured failure of its own) and bounded here instead.
+    # See docs/BUGS.md.
+    "But open_app is ONLY for an explicit request to open, launch, start, or "
+    "run an application. A question that merely asks what something IS, what "
+    "you know, or what hardware, settings, or preferences the user has is "
+    "NEVER a request to open an app - answer it directly and call NO tool. "
     "CRITICAL: a request to DO something - open an app, create, delete, move, "
     "or rename anything - is ALWAYS a brand-new action, never a repeat of an "
     "earlier one. You MUST call the tool again, even if you opened the same "
@@ -100,13 +109,33 @@ _SYSTEM_PROMPT = (
     "deleted, moved, or renamed anything unless a tool result in THIS "
     "exchange says so - an earlier turn in this conversation is NOT evidence "
     "that anything happened now. "
+    # "notes" used to appear in the list below, and it collided with the vault
+    # injection in run(), which announced itself as "the user's personal
+    # notes". Asked "what kind of code style do I prefer?", the model had the
+    # answer sitting in its context and called notion_search anyway - because
+    # this clause told it any question about "notes" MUST hit a tool. It then
+    # answered "I don't have access to your personal code style preferences",
+    # which was false, and the Notion round trip produced a 28s worst case.
+    # Narrowed to "Notion pages" so it names the actual tool-backed source,
+    # and the injection was reworded to stop using the word. See docs/BUGS.md.
     "CRITICAL: if the user's question is about the calendar, email, files, "
-    "notes, apps, or any other tool-backed information, you MUST call that "
-    "tool again to get a fresh answer - EVEN IF the exact same or a similar "
-    "question already appears earlier in this conversation. Do NOT answer a "
-    "calendar/email/file/notes/app question by reusing, repeating, or "
-    "rewording a previous answer instead of calling the tool - treat every "
-    "such question as if you are being asked for the first time."
+    "Notion pages, apps, or any other tool-backed information, you MUST call "
+    "that tool again to get a fresh answer - EVEN IF the exact same or a "
+    "similar question already appears earlier in this conversation. Do NOT "
+    "answer a calendar/email/file/Notion/app question by reusing, repeating, "
+    "or rewording a previous answer instead of calling the tool - treat every "
+    "such question as if you are being asked for the first time. "
+    # The counterpart to the clause above. Facts about the USER come from
+    # Dawna's own memory and are already in context when they're relevant -
+    # re-fetching them from a connector is both wrong (the connector doesn't
+    # have them) and slow. Deliberately scoped to personal facts so it cannot
+    # weaken the hard-won instruction above about re-calling tools for fresh
+    # calendar/email/file data.
+    "CRITICAL: when a message above provides remembered facts about the user, "
+    "those facts are TRUE and are your own memory. Answer directly from them. "
+    "Never say you don't know or don't have access to something that is "
+    "stated there, and never call a tool to look up a personal fact you have "
+    "already been given."
 )
 
 
@@ -274,13 +303,14 @@ def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None, reset_me
     ConversationMemory.clear) that the reset_memory tool fires - see
     tools.RESET_MEMORY_SCHEMA.
     """
-    # ollama.Client defaults to timeout=None, which httpx treats as NO
-    # timeout at all - a stalled Ollama request then blocks forever with no
-    # error. Caught live: "what do you know about me" hung the real app for
-    # over a minute with the process at near-zero CPU and no subprocess
-    # running, so nothing was actually working - it was just stuck with no
-    # way out. See docs/BUGS.md.
-    client = ollama.Client(host=cfg["llm"]["ollama_url"], timeout=cfg["llm"]["request_timeout_seconds"])
+    # A SHARED client (see ollama_client.py): constructing one measured 0.254s
+    # on this rig, which is pure overhead repeated on every call. It also
+    # carries the request timeout - ollama.Client defaults to timeout=None,
+    # which httpx treats as NO timeout at all. Caught live: "what do you know
+    # about me" hung the real app for over a minute with the process at
+    # near-zero CPU and no subprocess running, so nothing was actually working
+    # - it was just stuck with no way out. See docs/BUGS.md.
+    client = ollama_client.get_client(cfg)
     model = cfg["llm"]["model"]
     # Without this, Ollama silently runs the model at its own runtime default
     # (measured at 4096 tokens on this install, not the model's real 32k-40k
@@ -311,9 +341,19 @@ def run(text: str, cfg: dict, confirm=None, on_tool=None, history=None, reset_me
     # comparison that motivated this.
     vault_note = vault.retrieve(text, cfg)
     if vault_note:
+        # The wording matters and is deliberate. This used to say "the user's
+        # personal notes", which collided with _SYSTEM_PROMPT's instruction to
+        # always call a tool for questions about "notes" - so the model
+        # ignored what was right here and called notion_search instead. Says
+        # "your memory" now: it is Dawna's own, and nothing here should read
+        # as a pointer to some external source she ought to go fetch.
+        # See docs/BUGS.md.
         messages.append({
             "role": "system",
-            "content": f"Relevant memory from the user's personal notes:\n{vault_note}",
+            "content": (
+                "From your own memory, these facts about the user are true "
+                f"and already available to you - answer from them directly:\n{vault_note}"
+            ),
         })
     messages.append({"role": "user", "content": text})
 

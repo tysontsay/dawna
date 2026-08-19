@@ -228,7 +228,34 @@ This project is being built incrementally. **Do not jump ahead to a later phase'
       pressure remains. Note `echo-type` also loads whisper onto the same card when
       running; its contribution is unmeasured. Full writeup in docs/BUGS.md.
     - **Note for future model changes:** `num_ctx` is *not* a latency lever — load time
-      measured flat across 16384/8192/4096. Don't shrink it hoping for speed.
+      measured flat across 16384/8192/4096. Don't shrink it hoping for speed. Neither is
+      `OLLAMA_FLASH_ATTENTION` — tested 2026-08-18 on a long prompt, decode went 55.2 →
+      55.5 tok/s (noise) with *worse* wall-time variance, and was reverted.
+  - **Memory benchmark + correctness pass — done, 2026-08-18.** Benchmarked every memory
+    action (5 trials each) rather than guessing at runtime. Timings were fine; the value
+    was that it checked *what happened*, not just how long it took — and found four
+    correctness defects, all now fixed and re-verified. Full writeups in docs/BUGS.md.
+    - **She contradicted her own memory.** A two-word collision: the vault injection
+      called itself the user's *"notes"* while `_SYSTEM_PROMPT` ordered a tool call for
+      any question about *"notes"* — so she called `notion_search` and answered *"I don't
+      have access to your code style preferences"* with the answer already in context.
+      `notion_search` 5/5 → 0/5; 2.10s → 0.71s; the 28s worst case gone.
+    - **Asking about the GPU launched File Explorer.** `open_app(name="explorer")` fired
+      5/5 on *"what GPU do I use?"* — a real side effect, predating the vault. The
+      `open_app` instruction had no upper bound; now scoped to explicit open/launch
+      requests. Spurious calls 5/5 → 0/5, real ones still 5/5.
+    - **`add_vault_note` created competing duplicates** (root `tyson.md` vs the real
+      `people/tyson.md`), and the duplicate *won retrieval* — so this was producing wrong
+      answers, not just clutter. Bare names now match an existing note anywhere in the vault.
+    - **Self-knowledge was improvised.** `vault.write_self_knowledge()` now regenerates
+      `dawna/capabilities.md` from the real tool registry at every startup, so "what can
+      you do?" can't drift from what she actually has.
+    - **Threshold re-tuned 0.42 → 0.44** on the new distribution; margin is only ~0.02 and
+      needs re-measuring as notes accumulate.
+    - **Runtime, same pass:** `ollama.Client` was being constructed on every call (0.254s
+      of pure overhead, 84% of vault retrieval). Now a shared cached client in
+      `src/assistant/ollama_client.py` — retrieval 0.302s → **0.028s**, `llm.run()` 1.16s →
+      **0.581s**. End-to-end queries are now 1.2-3.3x faster.
   - **`split_screen` tool — built and verified live (directly, not yet via voice), 2026-08-18.**
     Snaps two apps to the left/right halves of the screen, launching either one first via the
     existing `open_app` allowlist if it isn't already running. No confirmation gate — Tyson's

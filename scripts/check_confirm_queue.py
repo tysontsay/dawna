@@ -53,7 +53,7 @@ class FakeClient:
         self.script = list(script)
         self.calls_seen = []
 
-    def __call__(self, *_a, **_kw):   # stands in for ollama.Client(host=...)
+    def __call__(self, *_a, **_kw):   # stands in for ollama_client.get_client(cfg)
         return self
 
     def chat(self, model, messages, tools=None, think=None, options=None, keep_alive=None):
@@ -117,12 +117,12 @@ def main() -> int:
             {"message": {"content": "Done."}},
         ]
         fake = FakeClient(script)
-        original_client = llm.ollama.Client
-        llm.ollama.Client = fake
+        original_client = llm.ollama_client.get_client
+        llm.ollama_client.get_client = lambda cfg: fake
         try:
             llm.run("rename my old drafts", cfg, confirm=record_and_decline)
         finally:
-            llm.ollama.Client = original_client
+            llm.ollama_client.get_client = original_client
 
         check("one confirmation per file", len(seen) == 5, f"got {len(seen)}")
         labelled = [f"({i} of 5)" in m for i, m in enumerate(seen, start=1)]
@@ -142,11 +142,11 @@ def main() -> int:
             {"message": {"content": "Done."}},
         ]
         fake = FakeClient(script)
-        llm.ollama.Client = fake
+        llm.ollama_client.get_client = lambda cfg: fake
         try:
             llm.run("rename that draft", cfg, confirm=record_and_decline)
         finally:
-            llm.ollama.Client = original_client
+            llm.ollama_client.get_client = original_client
         check("single gate has no '(1 of 1)' noise",
               len(seen) == 1 and " of " not in seen[0], seen[0] if seen else "no gate")
 
@@ -161,11 +161,11 @@ def main() -> int:
             {"message": {"content": "Renamed the draft."}},
         ]
         fake = FakeClient(script)
-        llm.ollama.Client = fake
+        llm.ollama_client.get_client = lambda cfg: fake
         try:
             answer = llm.run("rename my draft", cfg, confirm=record_and_decline)
         finally:
-            llm.ollama.Client = original_client
+            llm.ollama_client.get_client = original_client
         check("a second round of tool calls is allowed", len(seen) == 1, f"gates seen: {len(seen)}")
         check("the final text answer is returned", answer == "Renamed the draft.", answer)
 
@@ -179,11 +179,11 @@ def main() -> int:
         ] * llm.MAX_TOOL_ROUNDS
         script.append({"message": {"content": "forced answer"}})
         fake = FakeClient(script)
-        llm.ollama.Client = fake
+        llm.ollama_client.get_client = lambda cfg: fake
         try:
             answer = llm.run("loop forever", cfg, confirm=record_and_decline)
         finally:
-            llm.ollama.Client = original_client
+            llm.ollama_client.get_client = original_client
         tool_rounds = sum(1 for c in fake.calls_seen if c["had_tools"])
         check(f"stops after MAX_TOOL_ROUNDS ({llm.MAX_TOOL_ROUNDS})",
               tool_rounds == llm.MAX_TOOL_ROUNDS, f"ran {tool_rounds} rounds")

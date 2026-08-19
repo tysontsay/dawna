@@ -60,7 +60,12 @@ dawna/
 │   ├── vault.py                  # Persistent, cross-session memory: embedding
 │   │                              # retrieval over a folder of markdown notes
 │   │                              # (an Obsidian vault). sync_index/retrieve/
-│   │                              # add_note. See "Persistent memory vault" below.
+│   │                              # add_note/write_self_knowledge. See
+│   │                              # "Persistent memory vault" below.
+│   ├── ollama_client.py          # One shared, reused ollama.Client per
+│   │                              # (host, timeout). Constructing one measured
+│   │                              # 0.254s - pure overhead that was being paid
+│   │                              # on every turn. See docs/BUGS.md.
 │   ├── tools.py                  # The tools themselves: one function + its JSON
 │   │                              # schema side by side. get_current_time,
 │   │                              # search_files, open_file, rename_file,
@@ -1149,8 +1154,31 @@ this file. See docs/BUGS.md for the numbers.
   uses for file management.
 
 **`min_similarity` was tuned against real scores, not guessed** - see
-docs/BUGS.md for the actual numbers from a single-note vault; expect this to
-need revisiting as more, more varied notes accumulate.
+docs/BUGS.md for the actual numbers; it has already been re-tuned once (0.42 →
+0.44) because adding a second note shifted the whole distribution. Expect to
+re-measure it as more notes accumulate - the current margin between the worst
+false positive and the lowest true positive is only ~0.02.
+
+**Self-knowledge: `dawna/capabilities.md` is generated, not written.**
+`vault.write_self_knowledge(schemas, cfg)` rebuilds it from the real tool
+registry at every startup (called from `main.py` immediately before
+`sync_index()`, so it's embedded in the same pass). It exists because "what
+are your capabilities?" was previously answered by improvising, and retrieved
+the note about *Tyson* to answer a question about *Dawna*. Two things to know:
+- It takes `schemas` as an **argument** rather than importing `tools` -
+  `tools.py` already imports `vault.py`, so the reverse would be a circular
+  import. `main.py` has both and passes them in.
+- It is the **only** vault file ever overwritten rather than appended to (it's
+  derived data and must mirror the registry exactly). The path is hardcoded to
+  `vault.SELF_KNOWLEDGE_NOTE` so it can never clobber a note Tyson wrote, and
+  the generated file says "do not hand-edit" at the top. To change what it
+  says, add or remove a tool in `tools.py`.
+
+**Note matching on write:** `add_vault_note("tyson", ...)` finds an existing
+`tyson.md` *anywhere* in the vault (case-insensitive stem match) rather than
+creating a competing one at the root. It used to do the latter, and the
+duplicate then won retrieval and produced wrong answers about the user - see
+docs/BUGS.md. A name containing a folder (`people/tyson`) is used as given.
 
 **`reset_memory`** (a spoken "forget this conversation" / "clear your
 memory") lives in this section only by association - it clears the

@@ -282,6 +282,35 @@ This project is being built incrementally. **Do not jump ahead to a later phase'
     - **Not yet verified:** through the real `llm.run()` tool-calling path with a spoken
       request, or against a genuine multi-window app (both test apps only had one window open).
 
+  - **Live test-run bugs — fixed 2026-08-19.** Three reported by Tyson using it for real.
+    Full writeups in docs/BUGS.md.
+    - **Calendar went blind on the second question.** "What's on my calendar tomorrow" →
+      correct; "what about Sunday" → *"no events"*. Diagnosed by scripting the sequence:
+      **2 of 3 reproductions called no tool at all**, answering from the previous turn
+      (one invented "Sunday, August 22" — a Saturday). This is the "plain rephrase" gap
+      that had measured 0/5 against every system-prompt wording. Fixed structurally with
+      `tools.VOLATILE_TOOLS`: calendar/email/Notion/web/file-search turns are stored as a
+      **timestamped marker instead of their answer**, so nothing stale exists to reuse but
+      the topic is still remembered. **4/4 after** (was 1/3).
+    - **"VS Code" and "Google Chrome" were refused.** App matching was exact-key with a
+      prefix fallback that only helps when you say *less* than the key. Now: exact →
+      squashed (case/spaces/hyphens ignored) → config aliases (`tools.open_app_aliases`)
+      → unambiguous prefix. **The allowlist stays a hard Python boundary** — every pass
+      can only return a key that already exists, so matching got smarter without giving
+      the model a new launch target. Also added `MIN_APP_PREFIX` (3) after finding `"g"`
+      resolved to `github desktop`.
+    - **Saying "google" opened Calendar — probable, not proven.** Both names were being
+      refused outright at the time, so nothing in `open_app` opened anything; most likely
+      Chrome later launched and restored a Calendar tab. The refusal is fixed; the
+      calendar appearance is inference and would need the console log to confirm.
+  - **Measured while investigating, worth not re-deriving:** conversation memory size is
+    nearly free (0.63s at 0 turns vs 0.66s at 30), and toolset size is nearly free for
+    latency too (+0.12s from 4 → 64 tools). What *does* degrade with toolset size is
+    tool-choice accuracy once tools become confusable — 100% up to 32 tools, dropping to
+    83% at 48+ when near-synonym tools were added (`get_current_time` lost to
+    `system_clock` 3/3). So the constraint on growing the toolset is **distinctness, not
+    size or brevity**. See docs/BUGS.md.
+
 ## Explicitly not doing
 
 Both of these were on the roadmap and were **cut by Tyson on 2026-08-17**, after using

@@ -1098,6 +1098,34 @@ answer)` after a successful, non-tool-error answer.
 voice-confirm path above) never calls `llm.run()` and never touches
 `conversation` - a spoken "confirm"/"cancel" is not a memory turn.
 
+### Two kinds of memory, and why the distinction is enforced in code
+
+`main.py::_handle_utterance` sorts every finished turn into one of three
+buckets, and the sorting is the whole reliability story:
+
+| the turn used... | what gets stored | why |
+|---|---|---|
+| an **`ACTION_TOOLS`** tool (`open_app`, `delete_file`, ...) | **nothing** | "I opened Claude" is over the moment it's said. Replaying it taught the model the action was already handled - `open_app` then fired 0/6. |
+| a **`VOLATILE_TOOLS`** tool (`calendar_events`, `gmail_search`, `notion_search`, `web_search`, `search_files`) | the question + a **timestamped marker**, never the answer | The answer is a snapshot, true only for the moment and the day it was fetched. Stored verbatim, the model reuses it: asked about tomorrow then Sunday, it called no tool at all on 2 of 3 reproductions and once invented a Sunday date that was a Saturday. |
+| anything else | the full question and answer | Durable, so replaying it is safe and makes follow-ups work. |
+
+The marker looks like `[Looked this up at 6:02 PM using calendar_events. The
+answer is not kept because it goes out of date - call the tool again...]`. It
+deliberately keeps the *topic* while dropping the *content*: nothing stale
+exists to reuse, so the tool must be called again, but the conversation still
+knows what was being discussed.
+
+**Why this is in code and not in the system prompt:** every prompt wording
+tried against this failure measured 0/5. The same is true of the other two
+rows. This project's consistent result is that reliability comes from making
+the wrong thing impossible, not from instructing the model more firmly - see
+docs/BUGS.md.
+
+**Memory size is not a latency concern.** Measured 0.63s / 0.65s / 0.64s /
+0.66s at 0 / 5 / 15 / 30 turns of replayed history. What costs time is a tool
+call (a calendar lookup is ~25s), so a follow-up that has to re-query is
+paying for freshness, not for memory.
+
 `scripts/check_memory.py` covers eviction, message ordering, and idle expiry
 (via a monkeypatched clock, not a real sleep) with no GPU/Ollama/network
 needed - re-run it after any edit to `memory.py`.
@@ -1242,7 +1270,9 @@ works, not that Ollama will ever choose to call it.
 | Add/change the words that answer the confirm gate by voice | `src/assistant/voice_confirm.py` → `_YES_WORDS`/`_NO_WORDS`/`_YES_PHRASES`/`_NO_PHRASES`, then re-run `scripts/check_voice_confirm.py` |
 | Change how a spoken utterance is routed (gate vs. new request) | `main.py` → `on_start()`/`on_stop()` (`ui.is_confirm_pending()`) and `_answer_pending_confirm()` |
 | Change the "didn't catch that" wording | `src/assistant/ui/overlay.py` → `UNCLEAR_HINT` |
-| Change how many turns of conversation memory are kept, or how long idle before it resets | `config/default_config.json` → `memory.max_turns` / `memory.idle_timeout_seconds` (no code change needed) |
+| Change how many turns of conversation memory are kept, or how long idle before it resets | `config/default_config.json` → `memory.max_turns` / `memory.idle_timeout_seconds` (no code change needed). Memory size costs almost nothing in latency — measured 0.63s at 0 turns vs 0.66s at 30 — so keep it generous |
+| Let Dawna recognise another spoken name for an app | `config/default_config.json` → `tools.open_app_aliases` (no code change). Spacing/case/hyphens are already handled; an alias is only needed when the spoken name shares no prefix with the key ("google chrome" → chrome) |
+| Change which tools' answers are treated as going stale | `src/assistant/tools.py` → `VOLATILE_TOOLS`. Those turns are stored as a timestamped marker instead of their answer, so a follow-up must re-call the tool — see "Two kinds of memory" below |
 | Change how large a context window the model gets | `config/default_config.json` → `llm.num_ctx` |
 | Make Dawna respond faster / stop reloading models | `config/default_config.json` → `llm.keep_alive` (how long models stay pinned in VRAM). This is the biggest latency lever — warm ~0.3s vs ~6.5s cold. See "Runtime optimization" in docs/BUGS.md |
 | Change what gets pre-loaded at startup | `main.py` → `_warm_up()` |

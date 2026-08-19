@@ -11,6 +11,117 @@ Newest first.
 
 ---
 
+## Three bugs from Tyson's live test run: stale calendar answers, and app names that had to be spelled exactly right (2026-08-19)
+
+### 1. The second calendar question answered from memory instead of asking
+
+**Symptom, reported live:** *"I first asked what's on my calendar for tomorrow,
+and it told me exactly what was on my calendar. Right after that I asked what's
+on my calendar for Sunday and it told me it didn't see any events."*
+
+**Investigation.** Two documented bugs produce this same symptom and need
+opposite fixes, so the diagnostic that mattered was whether `calendar_events`
+*fired at all* on the second question - pagination (Phase 4) means the tool ran
+and came back empty; memory suppression (Phase 5) means it never ran. Scripted
+the exact two-turn sequence with `ConversationMemory` wired as `main.py` wires
+it. First run passed, which is why this needed repeating - **2 of 3
+reproductions called NO tool on the second question** and answered from the
+previous turn. One even produced *"Sunday, August 22, 2026"*; August 22 was a
+Saturday. So: memory suppression, not the calendar.
+
+This is the gap docs/BUGS.md already recorded as **unfixed** - every
+`_SYSTEM_PROMPT` wording tried measured 0/5 on a plain rephrase.
+
+**Root cause, more precisely than before.** `ACTION_TOOLS` already excludes
+"I opened Claude" style turns from memory, and its comment reasoned that
+*"You have a meeting at 3pm" stays true*. That was wrong in the way that
+matters: it stays true **about the day it was fetched for**, and once it is
+just assistant text in the transcript, nothing records which day that was. The
+model sees a plausible calendar-shaped answer and reuses it. Memory was
+storing two kinds of thing - durable facts and volatile snapshots - that are
+indistinguishable once written down.
+
+**Fix (structural, not prompt wording):** new `tools.VOLATILE_TOOLS`
+(`calendar_events`, `gmail_search`, `notion_search`, `web_search`,
+`search_files`). `main.py::_handle_utterance` stores those turns **without
+their answer**, replacing it with a timestamped marker:
+
+```
+[Looked this up at 6:02 PM using calendar_events. The answer is not kept
+ because it goes out of date - call the tool again to answer any follow-up
+ about this.]
+```
+
+Chosen over dropping the turn entirely because it keeps conversational
+continuity (she still knows the calendar came up) while leaving nothing stale
+to reuse - Tyson's objection to plain exclusion was that removing memory
+outright is inconvenient, and this answers both halves.
+
+**Verified: 4/4 runs now call `calendar_events` on the second question**
+(was 1/3), each returning correct Sunday events.
+
+**Latency note that shaped this design:** conversation memory size does *not*
+cost response time - measured 0 / 5 / 15 / 30 turns of history at 0.63 / 0.65 /
+0.64 / 0.66s. The cost of a calendar follow-up re-querying is the tool call
+(~25s), not the memory. So there is no reason to keep memory small.
+
+### 2. "VS Code" and "Google Chrome" were refused
+
+**Symptom, reported live:** saying *"VS Code"* got told the app isn't
+recognised and that the correct name is "VSCode" or "Visual Studio Code";
+*"Google Chrome"* was likewise reported unavailable.
+
+**Root cause.** `_resolve_app_entry` did an exact key lookup, then fell back to
+a **prefix** match on the allowlist key. That fallback only helps when the user
+says *less* than the key (`"github"` → `github desktop`). It cannot help when
+the user says the name as two words (`"vs code"` vs the key `vscode`) or says
+*more* than the key (`"google chrome"` is longer than `chrome`).
+
+**Fix.** Four passes, most exact first: exact key → squashed match (case and
+all non-alphanumerics removed, so `"VS Code"`/`"vs-code"` → `vscode`) →
+config-declared aliases (`tools.open_app_aliases`, for names sharing no prefix
+with their key: `"google chrome"`/`"google"` → chrome, `"visual studio code"` →
+vscode) → unambiguous prefix.
+
+**The safety property is unchanged, and that distinction is the point.** Tyson
+asked, reasonably, why this needs exact matching when the model obviously
+understands "vs code" means VS Code. The answer is that two different things
+were conflated: *what may be launched* (a hard Python allowlist, because the
+model once substituted a random different app 9/15 times) and *how a spoken
+name maps onto an allowlist entry* (just string matching). Every pass above can
+only ever return a key that already exists in the allowlist, and an alias must
+point at one - so matching got smarter without giving the model any new target.
+
+**Also tightened while here:** the prefix pass had no minimum length, so `"g"`
+resolved to `github desktop` - one mis-transcribed syllable could launch an app
+nobody asked for, which is the substitution class the allowlist exists for.
+Now requires `MIN_APP_PREFIX` (3) characters. `"calc"` and `"github"` still
+work; `"g"`, `"c"` and `""` are refused.
+
+**Verified:** 22 resolution cases - every reported spelling of VS Code and
+Chrome resolves correctly, and `photoshop`/`word`/`cmd`/`powershell`/`g`/`c`/
+`""` are all still refused.
+
+### 3. Saying "google" opened Google Calendar — most likely explained, not proven
+
+**Symptom, reported live:** told it wasn't a recognised app for "google
+chrome"; Tyson then said *"google"*, and Calendar opened.
+
+**Status: probable, unconfirmed.** Before fix 2, both names were refused
+outright, so nothing in `open_app` could have opened anything - meaning
+whatever appeared came from somewhere else. The most likely explanation is
+that Chrome eventually launched and **restored its previous session**, which
+had Google Calendar open; that would look exactly like "it opened my
+calendar". After fix 2, `"Open Google Chrome."` and `"Open google."` both
+resolve to `chrome` and behave correctly.
+
+**Not proven** - settling it needs the console log from that moment (a
+`Tool call:` line would say definitively which tool ran). Recorded here rather
+than marked fixed, because the *reported* refusal is definitely fixed while
+the calendar appearance is inference.
+
+---
+
 ## Four defects found by benchmarking the memory path — including one that opened File Explorer to answer a hardware question (2026-08-18)
 
 **Context:** Tyson asked for a runtime benchmark of every memory action so its

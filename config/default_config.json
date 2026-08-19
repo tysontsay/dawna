@@ -55,6 +55,18 @@
       "echotype": ["C:\\GitHub\\echo-type\\.venv\\Scripts\\pythonw.exe", "C:\\GitHub\\echo-type\\main.py"],
       "_comment": "Fixed allowlist: open_app() can ONLY launch something listed here. A value is either a single path (string) or a full command with arguments (list). Microsoft Store apps (Claude, Spotify) have no launchable .exe path - their WindowsApps folder is permission-locked and version-stamped - so they launch by app ID via explorer.exe (get IDs from 'Get-StartApps' in PowerShell). Discord is Squirrel-based like an MSIX app but not one - its real Discord.exe lives in a version-stamped app-x.x.x folder that changes on every auto-update, so it launches the same way the Start Menu shortcut does: via the stable Update.exe with --processStart, which resolves the current version itself. EchoType is a Python app, so it needs its venv interpreter plus the script. GitHub Desktop is Squirrel-based like Discord, but needed the AppsFolder route instead: the top-level GitHubDesktop.exe in its AppData folder is a Squirrel STUB that exits 0 without launching anything when started detached, so open_app reported success and no window ever appeared (see docs/BUGS.md). Pointing at the real exe inside the app-x.x.x folder would work but breaks on every update, which is exactly what the stub exists to avoid; the Start Menu AppID is version-independent. Calculator needed the same explicit-process fix, found live while building split_screen (2026-08-18): C:\\Windows\\System32\\calc.exe is itself a launcher stub that starts, hands off to the real UWP process, and exits within about a second - _wait_for_process happened to catch it mid-handoff often enough that open_app's own verification looked fine, but by the time a second lookup (split_screen finding its window) ran moments later, calc.exe had already exited and nothing matched. The real, persistent process is CalculatorApp.exe (confirmed via Get-Process), so 'process' now names that instead of being inferred from calc.exe's path. vscode got the same 'process' addition for a different reason: its command is a .cmd launcher script, not a direct .exe, so _normalize_open_command's inference (which only fires for a single direct .exe path) never applied and it had NO process verification at all before now - harmless for open_app (which just falls back to 'started, could not verify'), but split_screen has nothing to find its window by without one. To add an app, add a line here; no code changes needed."
     },
+    "open_app_aliases": {
+      "google chrome": "chrome",
+      "google": "chrome",
+      "visual studio code": "vscode",
+      "vs code": "vscode",
+      "code": "vscode",
+      "file explorer": "explorer",
+      "windows explorer": "explorer",
+      "github": "github desktop",
+      "calc": "calculator",
+      "_comment": "Extra spoken names that map onto an open_app key above. Added 2026-08-19 after Tyson hit this live: 'VS Code' and 'Google Chrome' were both refused. Matching handles spacing/punctuation itself (_squash: 'vs code' already finds 'vscode', so that entry is belt-and-braces), and an unambiguous prefix already covers 'github' -> 'github desktop'. What needs a real alias is a spoken name that shares no prefix with its key: 'google chrome'/'google' -> chrome, 'visual studio code' -> vscode. SAFETY: a value here must be an existing key in open_app above - an alias can only ever redirect to something already allowlisted, never introduce a new launch target, so the hard guarantee is unchanged. 'google' -> chrome is a judgement call (Tyson says 'google' meaning the browser); remove it if you'd rather 'open google' be refused."
+    },
     "web_search": {
       "cli": "claude",
       "allowed_tools": "WebSearch,WebFetch",

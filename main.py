@@ -4,10 +4,12 @@ Run from the repo root:
 
     .venv\\Scripts\\python.exe main.py
 
+    
 Hold Right Ctrl, speak, release. Ctrl+C to quit.
 """
 
 import ctypes
+import datetime
 import logging
 import sys
 import threading
@@ -294,11 +296,36 @@ def _handle_utterance(
         # system prompt only recovered 2/6, so this is enforced here instead.
         # Informational turns are still kept, which is what makes a follow-up
         # like "what about tomorrow" work. See docs/BUGS.md.
-        if set(tools_used) & tools.ACTION_TOOLS:
+        used = set(tools_used)
+        if used & tools.ACTION_TOOLS:
             log.info(
                 "Not remembering this turn: used action tool(s) %s",
-                sorted(set(tools_used) & tools.ACTION_TOOLS),
+                sorted(used & tools.ACTION_TOOLS),
             )
+        elif used & tools.VOLATILE_TOOLS:
+            # The answer is a snapshot, true only for the moment it was
+            # fetched - so the TEXT is dropped and only the fact that the
+            # topic came up is kept, stamped with when. Two things this buys:
+            # nothing stale exists for the model to reuse (it has to call the
+            # tool again, which is the whole point), and the conversation
+            # still knows what was being discussed, so this isn't the same as
+            # having no memory at all.
+            #
+            # Found live: "calendar tomorrow?" then "calendar Sunday?" called
+            # no tool at all on 2 of 3 reproductions and reused the first
+            # answer, once inventing a Sunday date that was really a Saturday.
+            # Prompt wording had already failed this case 0/5. See BUGS.md.
+            stamp = datetime.datetime.now().strftime("%I:%M %p").lstrip("0")
+            marker = (
+                f"[Looked this up at {stamp} using {', '.join(sorted(used & tools.VOLATILE_TOOLS))}. "
+                f"The answer is not kept because it goes out of date - "
+                f"call the tool again to answer any follow-up about this.]"
+            )
+            log.info(
+                "Remembering this turn WITHOUT its answer: volatile tool(s) %s",
+                sorted(used & tools.VOLATILE_TOOLS),
+            )
+            conversation.add_turn(text, marker)
         else:
             conversation.add_turn(text, answer)
         print(f"assistant: {answer}")

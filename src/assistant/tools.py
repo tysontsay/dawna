@@ -190,6 +190,32 @@ ACTION_TOOLS = CONFIRM_REQUIRED | frozenset({
 })
 
 
+# Tools whose ANSWERS go stale. The comment above says "You have a meeting at
+# 3pm" stays true - that turned out to be wrong in the way that matters. It
+# stays true about the day it was fetched for, and the model cannot tell which
+# day that was once it's just assistant text in the transcript.
+#
+# Found live by Tyson: he asked what was on his calendar tomorrow (correct,
+# tool called), then what was on it Sunday - and 2 of 3 reproductions called
+# NO tool at all, answering from the previous turn. One even fabricated
+# "Sunday, August 22" when August 22 was a Saturday. This is the
+# "plain rephrase" gap docs/BUGS.md records as unfixed after every wording of
+# _SYSTEM_PROMPT was tried (0/5).
+#
+# So the fix is structural, like ACTION_TOOLS above: main.py stores a
+# timestamped placeholder for these turns instead of the answer text. Nothing
+# stale exists to reuse, so re-calling the tool is the only way to answer -
+# but the conversation still records that the topic came up, which is what
+# keeps "we were talking about my calendar" working.
+VOLATILE_TOOLS = frozenset({
+    "calendar_events",
+    "gmail_search",
+    "notion_search",
+    "web_search",
+    "search_files",
+})
+
+
 def _managed_roots(cfg: dict) -> list[Path]:
     """The folders file management is allowed to touch, fully resolved.
 
@@ -691,27 +717,89 @@ def _normalize_open_command(entry) -> tuple[list[str], str | None]:
     return command, process
 
 
+# Shortest spoken fragment allowed to select an app by prefix alone. See the
+# prefix pass in _resolve_app_entry for why this floor exists at all.
+MIN_APP_PREFIX = 3
+
+
+def _squash(name: str) -> str:
+    """Lowercase and strip everything that only varies by how a name is
+    WRITTEN rather than what it means: spaces, hyphens, underscores, dots.
+    "VS Code", "vs-code" and "vscode" all squash to "vscode".
+
+    This is what makes matching tolerant without making it loose - it can
+    only ever change which ALLOWLISTED key is selected, never introduce a
+    new target. See _resolve_app_entry.
+    """
+    return "".join(c for c in name.lower().strip() if c.isalnum())
+
+
 def _resolve_app_entry(name: str, cfg: dict) -> tuple[str, list[str], str | None] | None:
     """Resolve a spoken app name against the open_app allowlist, or None if
     it doesn't match unambiguously.
 
     Pulled out of open_app() so split_screen() can resolve app names exactly
-    the same way - two separate copies of "look it up, then try an
-    unambiguous prefix match" is exactly the kind of thing that quietly
-    drifts apart after one of them gets tweaked.
+    the same way - two separate copies of this logic is exactly the kind of
+    thing that quietly drifts apart after one of them gets tweaked.
+
+    Four passes, most exact first. Every one of them can only ever return a
+    key that is already in the allowlist, so the hard safety guarantee is
+    unchanged - what got smarter is the MATCHING, not what may be launched.
+    That distinction matters: the allowlist exists because the model once
+    substituted a random different app 9/15 times (docs/BUGS.md), and none of
+    this gives it any new target to pick.
+
+    Reported live by Tyson: "VS Code" and "Google Chrome" were both refused.
+    Exact lookup missed them because speech gives "vs code" (two words) for
+    the key "vscode", and the prefix pass below only helps when the user says
+    LESS than the key ("github" -> "github desktop"), never more - and
+    "google chrome" is longer than "chrome". See docs/BUGS.md.
     """
     allowlist = cfg["tools"]["open_app"]
     known = app_names(cfg)
     requested = name.lower().strip()
 
     command = allowlist.get(requested)
+
     if command is None:
-        # Speech won't always produce the exact key ("open GitHub" vs the
-        # "github desktop" entry), so fall back to a prefix match - but only
-        # when it's unambiguous, so "c" never silently picks between
-        # calculator/chrome/claude. This still only ever selects a name that
-        # is already in the allowlist, so the safety property holds.
-        candidates = [k for k in known if k.startswith(requested)]
+        # Pass 2: ignore spacing/punctuation differences ("vs code" -> vscode).
+        squashed = _squash(requested)
+        for key in known:
+            if _squash(key) == squashed:
+                requested, command = key, allowlist[key]
+                break
+
+    if command is None:
+        # Pass 3: config-declared aliases, for the names no amount of
+        # normalising will reach - "google chrome" and "chrome" share no
+        # prefix, and neither do "visual studio code" and "vscode". Aliases
+        # are matched squashed too, so an alias covers its own spelling
+        # variants without needing to be listed several times.
+        aliases = cfg["tools"].get("open_app_aliases", {})
+        squashed = _squash(requested)
+        for alias, target in aliases.items():
+            if alias.startswith("_"):
+                continue          # documentation key
+            if _squash(alias) == squashed and target in allowlist:
+                requested, command = target, allowlist[target]
+                break
+
+    if command is None:
+        # Pass 4: unambiguous prefix, so "open GitHub" still finds the
+        # "github desktop" entry. Only when exactly one key matches, so "c"
+        # never silently picks between calculator/chrome/claude.
+        #
+        # MIN_PREFIX exists because "unambiguous" is not the same as
+        # "intended": a single letter can be unambiguous purely by accident of
+        # what's installed - "g" resolved to github desktop, so one
+        # mis-transcribed syllable would have launched an app nobody asked
+        # for. That's the same class as the substitution bug the allowlist
+        # was built for (docs/BUGS.md). Three characters is enough for every
+        # real abbreviation in use ("calc", "github") while refusing noise.
+        squashed = _squash(requested)
+        if len(squashed) < MIN_APP_PREFIX:
+            return None
+        candidates = [k for k in known if _squash(k).startswith(squashed)]
         if len(candidates) == 1:
             requested = candidates[0]
             command = allowlist[requested]

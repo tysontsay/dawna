@@ -182,7 +182,7 @@ class GoogleCalendar:
         """
         if self._timezone is None:
             service = self._ensure_service()
-            entry = service.calendars().get(calendarId="primary").execute()
+            entry = self._execute(service.calendars().get(calendarId="primary"))
             name = entry.get("timeZone") or "UTC"
             try:
                 self._timezone = ZoneInfo(name)
@@ -207,9 +207,9 @@ class GoogleCalendar:
             ids: list[str] = []
             page_token = None
             while True:
-                response = service.calendarList().list(
+                response = self._execute(service.calendarList().list(
                     pageToken=page_token, showDeleted=False
-                ).execute()
+                ))
                 for item in response.get("items", []):
                     # Google omits "selected" entirely when a calendar is
                     # unticked, so this reads as "ticked, or the primary one".
@@ -235,6 +235,13 @@ class GoogleCalendar:
         the single worst calendar bug in this project was an unbounded,
         unpaginated query that reported a day as free because its events sat on
         page two (docs/BUGS.md).
+
+        `max_events` is a budget **per calendar**, and the caller trims the
+        merged, date-sorted result. Applying it to the running total instead
+        looks equivalent and is not: calendars are read one after another, so a
+        busy first calendar would exhaust the budget and every event on the
+        later ones would silently vanish - the same "confidently reports an
+        empty day" failure, just with a different cause.
         """
         tz = self.timezone()
         start = dt.datetime.combine(span.start, dt.time.min, tzinfo=tz)
@@ -246,8 +253,9 @@ class GoogleCalendar:
         service = self._ensure_service()
         for calendar_id in self.calendar_ids():
             page_token = None
+            from_this_calendar = 0
             while True:
-                response = service.events().list(
+                response = self._execute(service.events().list(
                     calendarId=calendar_id,
                     timeMin=start.isoformat(),
                     timeMax=end.isoformat(),
@@ -258,15 +266,17 @@ class GoogleCalendar:
                     orderBy="startTime",
                     maxResults=250,
                     pageToken=page_token,
-                ).execute()
-                collected.extend(response.get("items", []))
+                ))
+                items = response.get("items", [])
+                collected.extend(items)
+                from_this_calendar += len(items)
                 page_token = response.get("nextPageToken")
-                if not page_token or len(collected) >= max_events:
+                if not page_token or from_this_calendar >= max_events:
                     break
-        return collected[:max_events]
+        return collected
 
     def read(self, span: DateRange, max_events: int = 200) -> list["Event"]:
-        """`events_in_range`, normalised and sorted, under the lock."""
+        """`events_in_range`, normalised, sorted and capped, under the lock."""
         with self._lock:
             raw = self.events_in_range(span, max_events)
             tz = self.timezone()
@@ -275,7 +285,43 @@ class GoogleCalendar:
         # All-day events sort before timed ones on the same date, which is how
         # a person reads a day: the banner across the top, then the schedule.
         events.sort(key=lambda e: (e.start.date(), not e.all_day, e.start))
-        return events
+        # Trim AFTER merging and sorting, never per calendar - so what gets
+        # dropped is the furthest-out events, not whichever calendar happened
+        # to be read last.
+        return events[:max_events]
+
+    def _execute(self, request):
+        """Run one API request, turning a dead grant into a CalendarUnavailable.
+
+        Without this a revoked or expired grant comes back as an HttpError 401
+        or 403, which `calendar_events` would treat as a transient failure and
+        quietly fall back to the ~19s headless path. The assistant would keep
+        answering and nobody would ever learn the fast path was dead - exactly
+        the silent degradation this whole design is trying to avoid. A dead
+        grant is a setup problem and has to be said out loud.
+        """
+        from googleapiclient.errors import HttpError
+
+        try:
+            return request.execute()
+        except HttpError as exc:
+            status = exc.resp.status
+            # 403 is overloaded: it covers both "you are not allowed" and
+            # "you asked too often". Only the first is a setup problem - a rate
+            # limit really is transient, and telling the user to re-authorise
+            # over one would send them to fix something that isn't broken.
+            transient_403 = status == 403 and any(
+                reason in str(exc)
+                for reason in ("rateLimitExceeded", "userRateLimitExceeded",
+                               "quotaExceeded", "backendError")
+            )
+            if status == 401 or (status == 403 and not transient_403):
+                raise CalendarUnavailable(
+                    f"Google refused the Calendar request ({status}). The "
+                    "sign-in may have been revoked or expired - run 'python "
+                    "scripts/google_calendar_auth.py' to sign in again."
+                ) from exc
+            raise
 
 
 class Event:

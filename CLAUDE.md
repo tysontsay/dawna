@@ -158,6 +158,9 @@ There is deliberately no TTS row and no wake-word row — see "Explicitly not do
   updates this file in the same change.
 - [docs/BUGS.md](docs/BUGS.md) — every bug: symptom, root cause, fix, and whether it's
   actually been verified live. Also the home for measurements worth not re-deriving.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — how long every tool actually takes, with
+  trial counts and a correctness column. **Generated** by `scripts/benchmark_tools.py` —
+  re-run it rather than editing the file. Paid and side-effecting tools are opt-in tiers.
 - [docs/dawna-roadmap.md](docs/dawna-roadmap.md) — the original phase-by-phase plan.
 
 ## Build Phases
@@ -254,8 +257,9 @@ All offline (no GPU, Ollama, network, or Claude CLI) unless noted:
 | `scripts/check_file_management.py` | Path containment and refusal cases |
 | `scripts/check_memory.py` | Conversation memory eviction, ordering, idle expiry |
 | `scripts/check_confirm_queue.py` | Queued confirmations, multi-round tool loop |
-| `scripts/check_tool_calling.py` | Model tool-calling proof of concept |
+| `scripts/check_tool_calling.py` | **Needs Ollama.** Model tool-calling proof of concept |
 | `scripts/measure_vault_retrieval.py` | **Needs Ollama.** Re-tunes `min_similarity` |
+| `scripts/benchmark_tools.py` | **Not a check.** Times every tool; writes docs/BENCHMARKS.md |
 
 `scripts/google_calendar_auth.py` is **not** a check script — it is the one-time,
 interactive Google sign-in, run by hand. The assistant never runs it: the OAuth

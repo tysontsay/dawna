@@ -15,12 +15,22 @@ No GPU, no Ollama, no network, no Google credentials - runs in about a second.
 """
 
 import datetime as dt
+import json
 import pathlib
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 from assistant import calendar_dates as D  # noqa: E402
 from assistant import google_calendar as G  # noqa: E402
+from assistant import tools  # noqa: E402
+
+
+def _capped_cfg(max_events: int) -> dict:
+    """The real config, with a small enough event cap to force truncation."""
+    cfg = json.loads((ROOT / "config" / "default_config.json").read_text(encoding="utf-8"))
+    cfg["tools"]["calendar_events"]["google_api"]["max_events"] = max_events
+    return cfg
 
 SUNDAY = dt.date(2026, 8, 23)
 WEDNESDAY = dt.date(2026, 8, 26)
@@ -327,6 +337,122 @@ query = calendar._service.events().calls[0]
 check("a week-long span bounds to the whole week",
       (query["timeMin"], query["timeMax"]),
       ("2026-08-24T00:00:00+00:00", "2026-08-31T00:00:00+00:00"))
+
+print("\n--- a busy calendar must not starve the ones read after it ---")
+# max_events is a budget PER CALENDAR, and the merged result is trimmed only
+# after sorting. Spending one shared budget in read order looks equivalent and
+# is not: a busy first calendar would silently swallow every event on the
+# second - the same "confidently reports an empty day" failure by another route.
+
+
+class _PerCalendarEvents:
+    """A fake events() whose contents depend on which calendar is asked for."""
+
+    def __init__(self, by_calendar):
+        self.by_calendar = by_calendar
+        self.calls = []
+
+    def list(self, **kwargs):
+        self.calls.append(kwargs)
+        return _FakeRequest({"items": self.by_calendar[kwargs["calendarId"]]})
+
+
+def timed(title, hour, minute=0, calendar_day="2026-08-24"):
+    return {
+        "summary": title,
+        "start": {"dateTime": f"{calendar_day}T{hour:02d}:{minute:02d}:00+00:00"},
+        "end": {"dateTime": f"{calendar_day}T{hour:02d}:{minute:02d}:30+00:00"},
+    }
+
+
+def busy_calendar():
+    calendar = G.GoogleCalendar(pathlib.Path("nope"), pathlib.Path("nope"))
+    calendar._timezone = TZ
+    calendar._calendar_ids = ["work", "personal"]
+    calendar._service = _FakeService(_PerCalendarEvents({
+        # Exactly fills a max_events=5 budget on its own.
+        "work": [timed(f"Shift {n}", 8 + n) for n in range(5)],
+        "personal": [timed("Dentist", 8, 30)],
+    }))
+    return calendar
+
+
+# The fetch-level property: the budget is per calendar, so a first calendar
+# that fills it completely must NOT stop the second from being read at all.
+raw = busy_calendar().events_in_range(one_day, max_events=5)
+check("a full first calendar does not stop the second being fetched",
+      len(raw), 6)
+check("and the second calendar's event is among them",
+      "Dentist" in [item["summary"] for item in raw], True)
+
+# The merge-level property: the cap applies to the sorted result, so what gets
+# dropped is the LATEST event - never "whichever calendar was read last".
+titles = [e.title for e in busy_calendar().read(one_day, max_events=5)]
+check("the merged result is capped", len(titles), 5)
+check("trimmed by time, so the 08:30 event survives",
+      titles[:2], ["Shift 0", "Dentist"])
+check("and the last event of the day is what falls off",
+      "Shift 4" in titles, False)
+# Dropping events silently is exactly the failure this project keeps hitting,
+# so a truncated answer has to say so. Goes through the real tool entry point,
+# with the fake installed as the shared client.
+G._CLIENT = busy_calendar()
+try:
+    answer = tools._calendar_via_api("what's on tomorrow", _capped_cfg(5))
+finally:
+    G.reset()
+check("truncation is disclosed in the answer",
+      "Stopped after 5 events" in answer, True)
+check("and the answer still states the date it resolved to",
+      "Schedule for tomorrow (" in answer, True)
+
+print("\n--- a dead grant is surfaced, a rate limit is not ---")
+
+
+class _Resp:
+    def __init__(self, status):
+        self.status = status
+
+
+class _FakeHttpError(Exception):
+    def __init__(self, status, body=""):
+        super().__init__(body)
+        self.resp = _Resp(status)
+        self._body = body
+
+    def __str__(self):
+        return self._body
+
+
+class _Failing:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def execute(self):
+        raise self.exc
+
+
+import googleapiclient.errors  # noqa: E402
+
+# _execute catches the real HttpError, so the fake has to be one.
+googleapiclient.errors.HttpError = _FakeHttpError
+
+probe = G.GoogleCalendar(pathlib.Path("nope"), pathlib.Path("nope"))
+for status, body, should_surface in [
+    (401, "invalid credentials", True),
+    (403, "insufficientPermissions", True),
+    (403, "userRateLimitExceeded", False),
+    (500, "backend blew up", False),
+]:
+    try:
+        probe._execute(_Failing(_FakeHttpError(status, body)))
+        raised = "nothing"
+    except G.CalendarUnavailable:
+        raised = "CalendarUnavailable"
+    except _FakeHttpError:
+        raised = "passed through"
+    want = "CalendarUnavailable" if should_surface else "passed through"
+    check(f"{status} {body!r}", raised, want)
 
 
 print("\n--- the cache and the resolver must agree on what a word means ---")

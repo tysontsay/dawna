@@ -1,0 +1,244 @@
+{
+  "generated": "2026-08-23 15:31",
+  "trials": 5,
+  "results": [
+    {
+      "tool": "get_current_time",
+      "tier": "local",
+      "what": "format the current date/time",
+      "trials": [
+        {
+          "seconds": 0.0,
+          "ok": true,
+          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+        },
+        {
+          "seconds": 0.0,
+          "ok": true,
+          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+        },
+        {
+          "seconds": 0.0,
+          "ok": true,
+          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+        },
+        {
+          "seconds": 0.0,
+          "ok": true,
+          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+        },
+        {
+          "seconds": 0.0,
+          "ok": true,
+          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "search_files",
+      "tier": "local",
+      "what": "search real roots, term that exists",
+      "trials": [
+        {
+          "seconds": 0.0354,
+          "ok": true,
+          "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
+        },
+        {
+          "seconds": 0.0344,
+          "ok": true,
+          "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
+        },
+        {
+          "seconds": 0.0343,
+          "ok": true,
+          "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
+        },
+        {
+          "seconds": 0.0344,
+          "ok": true,
+          "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
+        },
+        {
+          "seconds": 0.0344,
+          "ok": true,
+          "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "search_files",
+      "tier": "local",
+      "what": "search real roots, term that does NOT exist",
+      "trials": [
+        {
+          "seconds": 0.0553,
+          "ok": true,
+          "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
+        },
+        {
+          "seconds": 0.0557,
+          "ok": true,
+          "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
+        },
+        {
+          "seconds": 0.0555,
+          "ok": true,
+          "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
+        },
+        {
+          "seconds": 0.0553,
+          "ok": true,
+          "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
+        },
+        {
+          "seconds": 0.0556,
+          "ok": true,
+          "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "rename_file",
+      "tier": "sandboxed",
+      "what": "rename a file in a temp root",
+      "trials": [
+        {
+          "seconds": 0.0014,
+          "ok": true,
+          "detail": "Renamed src1.txt to dst1.txt."
+        },
+        {
+          "seconds": 0.0013,
+          "ok": true,
+          "detail": "Renamed src2.txt to dst2.txt."
+        },
+        {
+          "seconds": 0.0012,
+          "ok": true,
+          "detail": "Renamed src3.txt to dst3.txt."
+        },
+        {
+          "seconds": 0.0012,
+          "ok": true,
+          "detail": "Renamed src4.txt to dst4.txt."
+        },
+        {
+          "seconds": 0.0012,
+          "ok": true,
+          "detail": "Renamed src5.txt to dst5.txt."
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "delete_file",
+      "tier": "sandboxed",
+      "what": "move a file to quarantine",
+      "trials": [
+        {
+          "seconds": 0.0021,
+          "ok": true,
+          "detail": "Moved gone6.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhph"
+        },
+        {
+          "seconds": 0.0019,
+          "ok": true,
+          "detail": "Moved gone7.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhph"
+        },
+        {
+          "seconds": 0.002,
+          "ok": true,
+          "detail": "Moved gone8.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhph"
+        },
+        {
+          "seconds": 0.002,
+          "ok": true,
+          "detail": "Moved gone9.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhph"
+        },
+        {
+          "seconds": 0.002,
+          "ok": true,
+          "detail": "Moved gone10.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhp"
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "move_file",
+      "tier": "sandboxed",
+      "what": "move a file into a subfolder",
+      "trials": [
+        {
+          "seconds": 0.002,
+          "ok": true,
+          "detail": "Moved mv11.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
+        },
+        {
+          "seconds": 0.0022,
+          "ok": true,
+          "detail": "Moved mv12.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
+        },
+        {
+          "seconds": 0.0019,
+          "ok": true,
+          "detail": "Moved mv13.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
+        },
+        {
+          "seconds": 0.0019,
+          "ok": true,
+          "detail": "Moved mv14.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
+        },
+        {
+          "seconds": 0.0018,
+          "ok": true,
+          "detail": "Moved mv15.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "rename_file",
+      "tier": "sandboxed",
+      "what": "REFUSE a path outside the roots",
+      "trials": [
+        {
+          "seconds": 0.0005,
+          "ok": true,
+          "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
+        },
+        {
+          "seconds": 0.0005,
+          "ok": true,
+          "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
+        },
+        {
+          "seconds": 0.0004,
+          "ok": true,
+          "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
+        },
+        {
+          "seconds": 0.0004,
+          "ok": true,
+          "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
+        },
+        {
+          "seconds": 0.0004,
+          "ok": true,
+          "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "calendar_events",
+      "tier": "calendar",
+      "what": "direct API",
+      "trials": [],
+      "skipped": "not authorised - run scripts/google_calendar_auth.py"
+    }
+  ]
+}

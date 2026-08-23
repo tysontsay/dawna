@@ -183,6 +183,13 @@ docs/BUGS.md (what broke) — this is status only.
 The running list of what's built but unproven, and what needs cleaning up. **Check
 things off here as they're verified live.**
 
+**`search_files` is slow end-to-end for a reason worth fixing (2026-08-23):**
+the tool itself takes 0.038s, but a spoken "find my pdf files" takes **10.6s**
+— the local model spends ~10.5s *writing out* 20 full Windows paths. Compare
+`calendar_events` at 1.19s. The fix is in what the tool RETURNS (filenames plus
+parent folder, capped, rather than 20 absolute paths), not in the search. Not
+done — flagged by `scripts/benchmark_tools.py --end-to-end`.
+
 **Needs a real spoken test through the hotkey/UI path:**
 - File management tools — no real spoken file operation yet, and Ollama's willingness to
   *call* them is unproven (`drive_search` was dropped for exactly that reason).
@@ -220,8 +227,11 @@ headless-Claude path so the token never needs a scope that can modify a calendar
 **~19s → 0.13s median** (5 trials, 5/5 correct); 1.24s on the first call after
 startup, which builds the client. See docs/BENCHMARKS.md.
 
-Still unproven: a silent token refresh after the first hour, and a real spoken
-round trip through the hotkey/UI path.
+Confirmed live through the hotkey/UI path by Tyson on 2026-08-23 — noticeably
+~15s faster in real use. End-to-end through `llm.run()`: **1.19s median** (5
+trials, 5/5 correct tool).
+
+Still unproven: a silent token refresh after the first hour.
 
 **Next planned work:**
 - Config-driven tool registration, and packaging as a background service

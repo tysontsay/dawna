@@ -354,7 +354,11 @@ def tier_end_to_end(trials: int) -> list[Result]:
         ("get_current_time", "what time is it"),
         ("calendar_events", "what's on my calendar tomorrow"),
         ("search_files", "find my pdf files"),
-        (None, "what is the capital of France"),  # should answer with NO tool
+        # Arithmetic on purpose. The point is to check Dawna does NOT reach for
+        # a tool when she already knows the answer - but a factual question
+        # ("capital of France") can plausibly trigger a real web_search, which
+        # is a paid Claude call. A sum cannot reasonably need one.
+        (None, "what is twelve times twelve"),
     ]:
         label = f"{question!r} (expects {expected or 'no tool'})"
         r = Result(expected or "(no tool)", "end-to-end", label)

@@ -770,13 +770,20 @@ clock or network, and `scripts/check_calendar_cache.py` tests it exhaustively
 where "today" no longer means the fetched date, and a failing fetcher poisoning
 nothing.
 
-**Cost note, now historical.** The refresh runs whether or not you ask anything.
-While each one was 2 real Claude calls, a 10-minute interval cost ~$3.84 per
-8-hour day just to leave the app open, so the shipped interval was **30 minutes**
-(~$1.28/day). With `google_api` enabled a refresh is 2 free HTTP requests, and
-the interval dropped to **5 minutes**. If you ever set `google_api.enabled` to
-false, put `refresh_seconds`/`max_age_seconds` back to 1800/2700 or it quietly
-starts spending money again.
+**Cost note, now historical — and the units were wrong.** The refresh runs
+whether or not you ask anything. This file used to price that in dollars per
+day; that was derived from API token pricing and **does not apply here.** The
+Claude Code CLI on this machine runs on Tyson's subscription with per-token
+billing disabled, so a headless call costs no money — it consumes **session
+quota**, the same pool an interactive Claude Code session draws from.
+
+The conclusion is unchanged and the reason is stronger: a background refresh
+firing every 10 minutes was spending a budget Tyson also needs for his own work,
+and running out is a hard stop rather than a bill. That is why the interval was
+30 minutes. With `google_api` enabled a refresh is 2 free HTTP requests costing
+no quota at all, so it dropped to **5 minutes**. If you ever set
+`google_api.enabled` to false, put `refresh_seconds`/`max_age_seconds` back to
+1800/2700 or the prefetch quietly starts eating your session limit again.
 
 ## Direct Google Calendar API (2026-08-23)
 

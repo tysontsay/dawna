@@ -13,10 +13,13 @@ later run can be diffed against this one rather than argued about).
 
 ## Why this is tiered instead of just running everything
 
-Three of Dawna's tools **cost real money** every time they run - they shell out
-to the Claude CLI at roughly $0.04-$0.27 a call. A naive "benchmark every tool
-5 times" would quietly spend a few dollars. So the paid tier needs `--yes-spend`
-and prints an estimate first.
+Three of Dawna's tools shell out to the Claude Code CLI, and every trial is a
+real call. On this machine that is **not** billed in dollars - per-token billing
+is disabled, so the CLI runs on Tyson's subscription and each call consumes
+**session quota**, the same pool his own interactive Claude Code sessions draw
+from. That is arguably a worse thing to spend without asking than money: running
+out is a hard stop mid-task, not a line on a bill. So the tier still needs
+`--yes-spend`, and the estimate is in calls and wall time rather than dollars.
 
 Others have **side effects that are not undoable by a benchmark**: `open_app`
 launches applications, `split_screen` moves real windows, `open_file` opens
@@ -66,13 +69,14 @@ from assistant import tools  # noqa: E402
 
 CFG = json.loads((ROOT / "config" / "default_config.json").read_text(encoding="utf-8"))
 
-# Rough per-call cost of the headless-Claude tools, from the 2026-08-20
-# benchmarking in docs/BUGS.md. Only used to warn before spending.
-COST_PER_CALL = {
-    "web_search": 0.15,
-    "gmail_search": 0.10,
-    "notion_search": 0.10,
-    "calendar_events": 0.04,
+# The headless-Claude tools and roughly how long each call takes (docs/BUGS.md,
+# 2026-08-20). Used only to tell the user what a --tier paid run will cost before
+# it starts. Deliberately NOT in dollars: this CLI runs on a subscription with
+# per-token billing disabled, so the currency is session quota, not money.
+SECONDS_PER_CALL = {
+    "web_search": 24.8,
+    "gmail_search": 22.6,
+    "notion_search": 18.3,
 }
 
 
@@ -497,13 +501,14 @@ def main() -> int:
         chosen = list(TIERS)
 
     if "paid" in chosen:
-        estimate = sum(COST_PER_CALL[t] for t in ("web_search", "gmail_search", "notion_search"))
-        estimate *= args.trials
+        calls = args.trials * len(SECONDS_PER_CALL)
+        minutes = args.trials * sum(SECONDS_PER_CALL.values()) / 60
         if not args.yes_spend:
-            print(f"--tier paid runs {args.trials} real Claude calls per tool "
-                  f"(~${estimate:.2f} total). Re-run with --yes-spend to allow it.")
+            print(f"--tier paid makes {calls} real Claude CLI calls (~{minutes:.0f} "
+                  "min), charged against your session quota rather than money. "
+                  "Re-run with --yes-spend to allow it.")
             return 1
-        print(f"Paid tier enabled - this will spend roughly ${estimate:.2f}.\n")
+        print(f"Paid tier enabled - {calls} calls, ~{minutes:.0f} min of session quota.\n")
 
     if shutil.which(CFG["tools"]["web_search"]["cli"]) is None and "paid" in chosen:
         print("The Claude CLI is not on PATH; the paid tier cannot run.")

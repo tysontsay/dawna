@@ -11,7 +11,7 @@ Newest first.
 
 ---
 
-## Calendar reads left the machine, cost money, and took 19s to do one HTTP request (2026-08-23)
+## Calendar reads left the machine and took 19s to do one HTTP request (2026-08-23)
 
 Not a bug report so much as the retirement of two bug *classes*. Worth logging
 here because the fix is structural, and because one genuine defect was found
@@ -21,8 +21,20 @@ while doing it.
 
 `calendar_events` shelled out to a headless Claude subprocess. Measured ~19s per
 lookup, of which **~90% was the agent rather than the calendar** — the actual
-work is one bounded HTTP request. It also billed per lookup, and sent the
-question off this machine, which is the opposite of what this project is for.
+work is one bounded HTTP request. It also burned session quota per lookup and
+sent the question off this machine, which is the opposite of what this project
+is for.
+
+> **Correction on cost units (2026-08-23).** Earlier entries in this file, and
+> the config comments, priced headless-Claude calls in dollars. That was derived
+> from API token pricing and is **wrong for this machine**: the Claude Code CLI
+> here runs on Tyson's subscription with per-token billing disabled, so a call
+> costs no money - it consumes **session quota**, the same pool his own
+> interactive Claude Code sessions draw from. Every conclusion drawn from those
+> numbers survives, and the reason gets stronger: quota running out is a hard
+> stop mid-task, not a line on a bill. The `total_cost_usd` field quoted further
+> down is what the CLI itself reported; it is a useful *relative* signal of how
+> much work a call did, not an amount anyone was charged.
 
 Underneath that sat the real problem: **a model was deciding what dates the
 question meant.** Two logged bugs came directly from that:

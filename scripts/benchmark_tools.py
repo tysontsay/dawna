@@ -270,8 +270,21 @@ def tier_calendar(trials: int) -> list[Result]:
                        skipped="not authorised - run scripts/google_calendar_auth.py")]
 
     # The cache would answer instantly and measure nothing, so it is bypassed:
-    # the number wanted here is what a COLD lookup costs.
+    # the number wanted here is what a real lookup costs.
     calendar_cache.install(None)
+
+    # The FIRST call is genuinely different and worth its own row: it builds the
+    # API client, refreshes the token if needed, and reads the calendar's time
+    # zone and calendar list. Every later call reuses all of that. Folding it
+    # into the steady-state rows just showed up as a mystery outlier, so it is
+    # measured once, deliberately, and the client is warm from here on.
+    google_calendar.reset()
+    r = Result("calendar_events", "calendar",
+               "FIRST call after startup (builds client, reads timezone + calendar list)")
+    results.append(run(
+        r, lambda: tools.calendar_events("what's on my calendar tomorrow", CFG), 1,
+        lambda v: ("not authorised" not in str(v), str(v).splitlines()[0][:80]),
+    ))
 
     for label, query in [
         ("one day (tomorrow)", "what's on my calendar tomorrow"),

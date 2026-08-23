@@ -1,5 +1,5 @@
 {
-  "generated": "2026-08-23 15:31",
+  "generated": "2026-08-23 16:19",
   "trials": 5,
   "results": [
     {
@@ -10,27 +10,27 @@
         {
           "seconds": 0.0,
           "ok": true,
-          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+          "detail": "Sunday, August 23, 2026 at 04:19 PM"
         },
         {
           "seconds": 0.0,
           "ok": true,
-          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+          "detail": "Sunday, August 23, 2026 at 04:19 PM"
         },
         {
           "seconds": 0.0,
           "ok": true,
-          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+          "detail": "Sunday, August 23, 2026 at 04:19 PM"
         },
         {
           "seconds": 0.0,
           "ok": true,
-          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+          "detail": "Sunday, August 23, 2026 at 04:19 PM"
         },
         {
           "seconds": 0.0,
           "ok": true,
-          "detail": "Sunday, August 23, 2026 at 03:31 PM"
+          "detail": "Sunday, August 23, 2026 at 04:19 PM"
         }
       ],
       "skipped": ""
@@ -41,27 +41,27 @@
       "what": "search real roots, term that exists",
       "trials": [
         {
-          "seconds": 0.0354,
+          "seconds": 0.0358,
           "ok": true,
           "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
         },
         {
-          "seconds": 0.0344,
+          "seconds": 0.0356,
           "ok": true,
           "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
         },
         {
-          "seconds": 0.0343,
+          "seconds": 0.0356,
           "ok": true,
           "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
         },
         {
-          "seconds": 0.0344,
+          "seconds": 0.0356,
           "ok": true,
           "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
         },
         {
-          "seconds": 0.0344,
+          "seconds": 0.0352,
           "ok": true,
           "detail": "C:\\Users\\tyson\\OneDrive\\Getting started with OneDrive.pdf C:\\Users\\tyson\\Downloa"
         }
@@ -74,27 +74,27 @@
       "what": "search real roots, term that does NOT exist",
       "trials": [
         {
-          "seconds": 0.0553,
+          "seconds": 0.0568,
           "ok": true,
           "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
         },
         {
-          "seconds": 0.0557,
+          "seconds": 0.0573,
           "ok": true,
           "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
         },
         {
-          "seconds": 0.0555,
+          "seconds": 0.0567,
           "ok": true,
           "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
         },
         {
-          "seconds": 0.0553,
+          "seconds": 0.057,
           "ok": true,
           "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
         },
         {
-          "seconds": 0.0556,
+          "seconds": 0.0617,
           "ok": true,
           "detail": "No files matching 'zzzznotarealfilename' found in C:\\Users\\tyson\\OneDrive, C:\\Us"
         }
@@ -107,7 +107,7 @@
       "what": "rename a file in a temp root",
       "trials": [
         {
-          "seconds": 0.0014,
+          "seconds": 0.0013,
           "ok": true,
           "detail": "Renamed src1.txt to dst1.txt."
         },
@@ -117,17 +117,17 @@
           "detail": "Renamed src2.txt to dst2.txt."
         },
         {
-          "seconds": 0.0012,
+          "seconds": 0.0013,
           "ok": true,
           "detail": "Renamed src3.txt to dst3.txt."
         },
         {
-          "seconds": 0.0012,
+          "seconds": 0.0013,
           "ok": true,
           "detail": "Renamed src4.txt to dst4.txt."
         },
         {
-          "seconds": 0.0012,
+          "seconds": 0.0014,
           "ok": true,
           "detail": "Renamed src5.txt to dst5.txt."
         }
@@ -142,27 +142,27 @@
         {
           "seconds": 0.0021,
           "ok": true,
-          "detail": "Moved gone6.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhph"
+          "detail": "Moved gone6.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtxj"
         },
         {
-          "seconds": 0.0019,
+          "seconds": 0.0021,
           "ok": true,
-          "detail": "Moved gone7.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhph"
+          "detail": "Moved gone7.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtxj"
         },
         {
-          "seconds": 0.002,
+          "seconds": 0.0021,
           "ok": true,
-          "detail": "Moved gone8.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhph"
-        },
-        {
-          "seconds": 0.002,
-          "ok": true,
-          "detail": "Moved gone9.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhph"
+          "detail": "Moved gone8.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtxj"
         },
         {
           "seconds": 0.002,
           "ok": true,
-          "detail": "Moved gone10.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhp"
+          "detail": "Moved gone9.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtxj"
+        },
+        {
+          "seconds": 0.002,
+          "ok": true,
+          "detail": "Moved gone10.txt to the review folder (C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtx"
         }
       ],
       "skipped": ""
@@ -175,27 +175,27 @@
         {
           "seconds": 0.002,
           "ok": true,
-          "detail": "Moved mv11.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
-        },
-        {
-          "seconds": 0.0022,
-          "ok": true,
-          "detail": "Moved mv12.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
+          "detail": "Moved mv11.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtxjjnd\\managed\\sub."
         },
         {
           "seconds": 0.0019,
           "ok": true,
-          "detail": "Moved mv13.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
+          "detail": "Moved mv12.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtxjjnd\\managed\\sub."
         },
         {
-          "seconds": 0.0019,
+          "seconds": 0.0023,
           "ok": true,
-          "detail": "Moved mv14.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
+          "detail": "Moved mv13.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtxjjnd\\managed\\sub."
         },
         {
           "seconds": 0.0018,
           "ok": true,
-          "detail": "Moved mv15.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpexhphy9f\\managed\\sub."
+          "detail": "Moved mv14.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtxjjnd\\managed\\sub."
+        },
+        {
+          "seconds": 0.002,
+          "ok": true,
+          "detail": "Moved mv15.txt to C:\\Users\\tyson\\AppData\\Local\\Temp\\tmpodtxjjnd\\managed\\sub."
         }
       ],
       "skipped": ""
@@ -206,6 +206,16 @@
       "what": "REFUSE a path outside the roots",
       "trials": [
         {
+          "seconds": 0.0006,
+          "ok": true,
+          "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
+        },
+        {
+          "seconds": 0.0005,
+          "ok": true,
+          "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
+        },
+        {
           "seconds": 0.0005,
           "ok": true,
           "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
@@ -216,17 +226,7 @@
           "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
         },
         {
-          "seconds": 0.0004,
-          "ok": true,
-          "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
-        },
-        {
-          "seconds": 0.0004,
-          "ok": true,
-          "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
-        },
-        {
-          "seconds": 0.0004,
+          "seconds": 0.0005,
           "ok": true,
           "detail": "Refused: C:\\GitHub\\escape.txt is outside the folders this assistant may manage. "
         }
@@ -236,9 +236,114 @@
     {
       "tool": "calendar_events",
       "tier": "calendar",
-      "what": "direct API",
-      "trials": [],
-      "skipped": "not authorised - run scripts/google_calendar_auth.py"
+      "what": "FIRST call after startup (builds client, reads timezone + calendar list)",
+      "trials": [
+        {
+          "seconds": 1.2411,
+          "ok": true,
+          "detail": "Nothing is scheduled for tomorrow (Monday 24 August 2026)."
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "calendar_events",
+      "tier": "calendar",
+      "what": "one day (tomorrow)",
+      "trials": [
+        {
+          "seconds": 0.1543,
+          "ok": true,
+          "detail": "Nothing is scheduled for tomorrow (Monday 24 August 2026)."
+        },
+        {
+          "seconds": 0.1221,
+          "ok": true,
+          "detail": "Nothing is scheduled for tomorrow (Monday 24 August 2026)."
+        },
+        {
+          "seconds": 0.1207,
+          "ok": true,
+          "detail": "Nothing is scheduled for tomorrow (Monday 24 August 2026)."
+        },
+        {
+          "seconds": 0.1831,
+          "ok": true,
+          "detail": "Nothing is scheduled for tomorrow (Monday 24 August 2026)."
+        },
+        {
+          "seconds": 0.1134,
+          "ok": true,
+          "detail": "Nothing is scheduled for tomorrow (Monday 24 August 2026)."
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "calendar_events",
+      "tier": "calendar",
+      "what": "a week",
+      "trials": [
+        {
+          "seconds": 0.1427,
+          "ok": true,
+          "detail": "Schedule for next week (Monday 24 August to Sunday 30 August 2026):"
+        },
+        {
+          "seconds": 0.1705,
+          "ok": true,
+          "detail": "Schedule for next week (Monday 24 August to Sunday 30 August 2026):"
+        },
+        {
+          "seconds": 0.1141,
+          "ok": true,
+          "detail": "Schedule for next week (Monday 24 August to Sunday 30 August 2026):"
+        },
+        {
+          "seconds": 0.1229,
+          "ok": true,
+          "detail": "Schedule for next week (Monday 24 August to Sunday 30 August 2026):"
+        },
+        {
+          "seconds": 0.1554,
+          "ok": true,
+          "detail": "Schedule for next week (Monday 24 August to Sunday 30 August 2026):"
+        }
+      ],
+      "skipped": ""
+    },
+    {
+      "tool": "calendar_events",
+      "tier": "calendar",
+      "what": "no date given (default horizon)",
+      "trials": [
+        {
+          "seconds": 0.1564,
+          "ok": true,
+          "detail": "Schedule for the next 7 days (Sunday 23 August to Saturday 29 August 2026):"
+        },
+        {
+          "seconds": 0.1507,
+          "ok": true,
+          "detail": "Schedule for the next 7 days (Sunday 23 August to Saturday 29 August 2026):"
+        },
+        {
+          "seconds": 0.1145,
+          "ok": true,
+          "detail": "Schedule for the next 7 days (Sunday 23 August to Saturday 29 August 2026):"
+        },
+        {
+          "seconds": 0.1663,
+          "ok": true,
+          "detail": "Schedule for the next 7 days (Sunday 23 August to Saturday 29 August 2026):"
+        },
+        {
+          "seconds": 0.1267,
+          "ok": true,
+          "detail": "Schedule for the next 7 days (Sunday 23 August to Saturday 29 August 2026):"
+        }
+      ],
+      "skipped": ""
     }
   ]
 }

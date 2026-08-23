@@ -213,18 +213,15 @@ things off here as they're verified live.**
 - A duplicate "Chris" event. `delete_calendar_event` will refuse to pick between two
   identical matches, by design — so this is a by-hand job.
 
-**Direct Google Calendar API — built 2026-08-23, NOT yet verified live:**
-Calendar *reads* now call the API directly (`src/assistant/google_calendar.py`),
-with dates resolved in Python (`src/assistant/calendar_dates.py`). Writes stay on
-the headless-Claude path so the token never needs a scope that can modify a
-calendar. All 8 offline check scripts pass. **Nothing here has touched a real
-Google account yet** — `credentials.json` does not exist on this machine. Before
-trusting it, verify:
-- `scripts/google_calendar_auth.py` completes and writes `token.json`
-- the latency claim ("well under 1s") — it has not been timed
-- `calendars: "selected"` picks up the calendars the real events live on
-- a silent token refresh after the first hour
-- a real spoken round trip through the hotkey/UI path
+**Direct Google Calendar API — verified live 2026-08-23.**
+Calendar *reads* call the API directly (`src/assistant/google_calendar.py`), with
+dates resolved in Python (`src/assistant/calendar_dates.py`). Writes stay on the
+headless-Claude path so the token never needs a scope that can modify a calendar.
+**~19s → 0.13s median** (5 trials, 5/5 correct); 1.24s on the first call after
+startup, which builds the client. See docs/BENCHMARKS.md.
+
+Still unproven: a silent token refresh after the first hour, and a real spoken
+round trip through the hotkey/UI path.
 
 **Next planned work:**
 - Config-driven tool registration, and packaging as a background service

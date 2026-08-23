@@ -281,7 +281,9 @@ class _FakeRequest:
     def __init__(self, payload):
         self.payload = payload
 
-    def execute(self):
+    # Accepts http= because the real client passes each worker thread its own
+    # transport - see GoogleCalendar._http_for_this_thread().
+    def execute(self, http=None):
         return self.payload
 
 
@@ -428,7 +430,7 @@ class _Failing:
     def __init__(self, exc):
         self.exc = exc
 
-    def execute(self):
+    def execute(self, http=None):
         raise self.exc
 
 

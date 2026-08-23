@@ -94,15 +94,44 @@ this would have passed silently and shipped.
 the query is bounded and fully paginated (fake service), and that with
 `google_api` enabled a calendar lookup shells out to **no subprocess at all**.
 
-**Live: NOT YET VERIFIED.** At the time of writing `credentials.json` does not
-exist on this machine, so nothing here has touched a real Google account. The
-following are unproven and should be checked before this is trusted:
+**Live: VERIFIED 2026-08-23**, against Tyson's real Google account.
 
-- the OAuth flow completing and `token.json` being written
-- the measured latency (the claim is "well under 1s"; it has not been timed)
-- that "selected" picks up the calendars Tyson's events actually live on
-- a silent token refresh after the first hour
-- a real spoken round trip through the hotkey/UI path
+- OAuth completed; `token.json` holds `calendar.readonly` **only**, with a
+  refresh token. Confirmed gitignored and invisible to `git status`.
+- **~19s -> 0.13s median** (5 trials, 5/5 correct). The first call after startup
+  costs 1.24s because it builds the client and reads the time zone and calendar
+  list; every call after reuses both. Full table in docs/BENCHMARKS.md.
+- The empty day was **checked, not trusted**. "Nothing scheduled tomorrow" is
+  correct: 17 events sit in the surrounding month and both neighbouring days
+  have entries, so 24 August is genuinely free. Given this project's history of
+  false empty days, an empty answer gets audited against a wide window before
+  it is believed.
+
+### Latency: nine calendars, read one after another
+
+The first live measurement was **1.15s**, not the "well under 1s" that had been
+claimed. The cause was not the API - it was that the account had **9 selected
+calendars** and `events_in_range` walked them sequentially, so the lookup cost
+nine round trips end to end.
+
+Fixed by fetching every calendar concurrently (`ThreadPoolExecutor`), which
+needed one real change: **httplib2 is not thread-safe**, so each worker gets its
+own `AuthorizedHttp` from a `threading.local`. The credentials object is still
+shared, deliberately - a token refreshed by one thread should be visible to all
+of them; it is only the connection underneath that cannot be shared.
+
+That took 1.15s -> 0.88s. The rest of the win came from Tyson unticking the six
+Google Classroom calendars (zero events across a 104-day window) in the Google
+Calendar UI, leaving one: **0.13s**. Nothing was lost by excluding them - the
+"Family" and "Canvas" calendars were audited individually and are both empty
+over the same window, and all 24 events in range live on the primary calendar.
+
+Worth noting for later: `calendars: "selected"` needed no config change to
+follow that. Unticking a calendar in Google's own UI is now how you change what
+Dawna reads, which is the behaviour that was wanted.
+
+**Still unproven:** a silent token refresh after the first hour, and a real
+spoken round trip through the hotkey/UI path (Ollama was not running).
 
 ---
 

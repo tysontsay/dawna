@@ -100,6 +100,29 @@ def main() -> int:
         else:
             print(f"ok   {name:24} --model {model}")
 
+    # Per-tool cli_flags are a measured latency win (docs/BUGS.md), and they are
+    # easy to lose silently in a refactor - the tool keeps working, just ~1.5s
+    # slower per call, with nothing failing to point at.
+    print("\n--- per-tool cli_flags reach the command line ---")
+    for name, expected in [
+        ("web_search", ["--strict-mcp-config", "--no-session-persistence"]),
+    ]:
+        argv = argvs[name]
+        missing = [flag for flag in expected if flag not in argv]
+        if missing:
+            failures.append(f"{name}: cli_flags missing from command: {missing}")
+            print(f"FAIL {name}: missing {missing}")
+        else:
+            print(f"ok   {name:24} {' '.join(expected)}")
+    # The connector tools must NOT get --strict-mcp-config: it would load no MCP
+    # servers at all, and theirs is the only tool they have.
+    for name in ("gmail_search", "notion_search"):
+        if "--strict-mcp-config" in argvs[name]:
+            failures.append(f"{name}: --strict-mcp-config would remove its own MCP server")
+            print(f"FAIL {name}: --strict-mcp-config would break it")
+        else:
+            print(f"ok   {name:24} keeps its MCP servers")
+
     print("\n--- the Python-level default is itself not Opus ---")
     if "opus" in tools.DEFAULT_HEADLESS_MODEL.lower():
         failures.append(f"DEFAULT_HEADLESS_MODEL is {tools.DEFAULT_HEADLESS_MODEL!r}")

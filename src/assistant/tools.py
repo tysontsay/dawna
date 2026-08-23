@@ -1369,6 +1369,13 @@ def _run_headless_claude(label: str, prompt: str, settings: dict) -> str:
     # misheard phrase full of quotes or ampersands is just text, not commands.
     command = [resolved, "-p", prompt, "--allowedTools", settings["allowed_tools"]]
 
+    # Extra CLI flags, per tool, from config. Exists because the flags that make
+    # a lookup faster are NOT the same for every tool: web_search wants every
+    # MCP server skipped (it needs none of them), while the Gmail/Notion tools
+    # obviously cannot have theirs taken away. Anything listed here is passed
+    # through verbatim, before --model.
+    command += list(settings.get("cli_flags", []))
+
     # Which Claude model answers this lookup, and the single biggest latency
     # lever these tools have (see docs/BUGS.md for the numbers).
     #

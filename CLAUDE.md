@@ -233,6 +233,12 @@ trials, 5/5 correct tool).
 
 Still unproven: a silent token refresh after the first hour.
 
+**`gmail_search` / `notion_search` still pay ~2s of MCP startup per call.**
+`web_search` got `--strict-mcp-config` (measured 4.48s -> 2.53s of pure startup;
+see docs/BUGS.md), but these two can't simply have it — their own MCP server is
+the only tool they have. The fix is `--strict-mcp-config --mcp-config <just
+their server>`; **not done**, needs each server's config JSON.
+
 **Next planned work:**
 - Config-driven tool registration, and packaging as a background service
   (the remaining Phase 5 items).

@@ -11,6 +11,86 @@ Newest first.
 
 ---
 
+## `web_search` was booting eight MCP servers it never used (2026-08-23)
+
+`web_search` measured 24.8s median. Some of that is genuinely fetching and
+reading web pages. A chunk of it was not.
+
+### What was wrong
+
+`_run_headless_claude` launched `claude -p` with no flags beyond `--allowedTools`
+and `--model`. The CLI therefore did everything it does for an interactive
+session, including **connecting to all eight remote MCP servers configured on
+this machine** - Gmail, Calendar, Drive, Notion, Higgsfield, plus three
+unauthenticated ones that presumably fail and retry. `web_search` needs none of
+them; it only uses the built-in WebSearch and WebFetch.
+
+Measured in isolation with a near-zero-token prompt, so the number is startup
+and nothing else:
+
+| | median |
+|---|---|
+| baseline | 4.48s |
+| `--strict-mcp-config` | 2.53s |
+
+### The sweep
+
+Five variants, three trials each, on a live weather query - deliberately the
+query class with a logged bug (the stale 83F reported at 5am), because it forces
+a real WebFetch rather than a cached snippet.
+
+| variant | range | median | source it trusted |
+|---|---|---|---|
+| A baseline (sonnet) | 11.52-**84.29s** | 12.89s | NWS Central Park, 77F |
+| **B + no-MCP/no-persist** | 9.20-14.73s | **11.37s** | NWS Central Park, 77F |
+| C B + `--effort low` | 8.60-11.82s | 8.82s | wttr.in, **82F** |
+| D haiku + flags | 21.95-28.71s | 25.59s | wttr.in, 82F, **1/3 refused** |
+| E B + trimmed system prompt | 9.61-15.18s | 11.90s | NWS Central Park, 77F |
+
+**B shipped.** 12.89s -> 11.37s, and a real call through the tool afterwards
+came back in 9.99s with the correct NWS answer.
+
+### The one worth not repeating: `--effort low` looked best and was wrong
+
+C was the fastest variant by 2.5s, and it would have been an easy thing to ship
+off the latency column alone. It changed **which source the answer came from**.
+Every other variant fetched the NWS Central Park station and reported 77F; C
+settled for wttr.in and reported 82F - a 5F disagreement, from a scraped
+aggregator, with no station named.
+
+That is precisely the failure `_FRESHNESS_INSTRUCTION` was written to prevent.
+Lower effort appears to mean "take the first fetch that answers" rather than
+"verify against something authoritative", which undoes the fix rather than
+speeding it up. 2.5s is not worth reopening a logged bug.
+
+This is the standing rule doing its job: **check what happened, not just how
+long it took.** A latency table alone would have picked the wrong winner.
+
+haiku was rejected twice over - *slower* than sonnet at 25.59s, and it refused
+outright on 1 of 3 trials ("I'm unable to retrieve the current weather"), the
+same refusal shape it showed on Notion in the 2026-08-20 pass. More evidence
+that `model` is a correctness dial and not a smaller-is-faster one.
+
+E was no better than B and adds a hand-written system prompt to maintain, so it
+was dropped.
+
+### Also worth knowing
+
+- The 84.29s baseline trial is the known tail that forced the 120s timeout. It
+  did not recur in the nine flagged trials, but three trials per variant is
+  nowhere near enough to claim it is gone. Treat the timeout as still needed.
+- **`--bare` is not an option here.** It skips more startup still, but forces
+  `ANTHROPIC_API_KEY` auth - OAuth and keychain are never read - which would
+  break the subscription sign-in this project relies on.
+- `cli_flags` is per-tool in config for a reason: `gmail_search` and
+  `notion_search` still pay the same ~2s MCP startup, but they cannot simply be
+  given `--strict-mcp-config`, because their own MCP server is the only tool
+  they have. The fix for them is `--strict-mcp-config --mcp-config <just their
+  server>`, which is **not done** - it needs each server's config JSON and would
+  break a working tool if it were wrong.
+
+---
+
 ## Calendar reads left the machine and took 19s to do one HTTP request (2026-08-23)
 
 Not a bug report so much as the retirement of two bug *classes*. Worth logging

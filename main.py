@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from assistant import gpu, llm, memory, ollama_client, tools, vault, voice_confirm  # noqa: E402
+from assistant import calendar_cache, gpu, llm, memory, ollama_client, tools, vault, voice_confirm  # noqa: E402
 from assistant.audio import Recorder  # noqa: E402
 from assistant.config import load_config  # noqa: E402
 from assistant.hotkeys import HotkeyManager  # noqa: E402
@@ -157,6 +157,19 @@ def main() -> None:
     # vault.sync_index()'s docstring for why this isn't a live file-watcher.
     vault.sync_index(cfg)
     threading.Thread(target=_warm_up, args=(transcriber, cfg), daemon=True).start()
+
+    # Keep today's and tomorrow's calendar warm in the background, so the most
+    # common calendar question is already answered before it is asked. Same
+    # daemon-thread reasoning as the warm-up above: it must never hold up
+    # startup, and if it fails, calendar_events simply goes live. The fetcher
+    # is injected, which is what let the ~19s headless-Claude round trip be
+    # swapped for a direct Calendar API call without touching the cache at
+    # all - see calendar_cache.py and google_calendar.py.
+    cache = calendar_cache.CalendarCache(
+        cfg, fetch_day=lambda day: tools.calendar_day_listing(day, cfg)
+    )
+    calendar_cache.install(cache)
+    cache.start()
 
     # From here on, anything touching the overlay from another thread MUST go
     # through ui.post()/ui.confirm(), never call an Overlay method directly -

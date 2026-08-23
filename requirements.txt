@@ -17,6 +17,27 @@ keyboard>=0.13.5
 # Local LLM + tool-calling client (talks to Ollama's HTTP API at 127.0.0.1:11434)
 ollama>=0.3.0
 
+# Direct Google Calendar reads (src/assistant/google_calendar.py), replacing a
+# headless-Claude subprocess for calendar LOOKUPS. google-auth-httplib2 is not
+# optional padding: it is what lets the API client be built with a real socket
+# timeout, and without one a network stall hangs the voice loop instead of
+# failing in words. Needs a one-time sign-in - see scripts/google_calendar_auth.py.
+google-api-python-client>=2.100
+google-auth-httplib2>=0.2
+google-auth-oauthlib>=1.2
+
+# Date arithmetic for calendar questions ("next Sunday" -> a real date), done in
+# Python rather than by a model. See src/assistant/calendar_dates.py for why.
+python-dateutil>=2.9
+
+# The IANA time zone database, as a package. NOT optional on Windows: Windows
+# ships no system tz database at all, so zoneinfo.ZoneInfo("America/Los_Angeles")
+# - or even "UTC" - raises ZoneInfoNotFoundError without this. Bounding a
+# calendar day means knowing where midnight is in the CALENDAR's zone, so
+# google_calendar.py cannot work without it. Caught the moment the first check
+# script ran on this machine; on Linux/macOS it would have passed silently.
+tzdata
+
 # (No Recycle Bin / send2trash dependency. delete_file briefly used one, but
 # it now moves files to a review folder instead of deleting them, which needs
 # nothing but shutil - and sidesteps Windows bypassing the Recycle Bin for

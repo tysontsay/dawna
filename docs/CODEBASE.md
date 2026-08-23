@@ -17,7 +17,14 @@ dawna/
 │                                # Tk root + overlay, wires hotkey → recorder →
 │                                # transcriber → LLM loop → overlay + console print.
 ├── requirements.txt            # Python deps (faster-whisper, sounddevice, keyboard,
-│                                # ollama, CUDA DLL wheels)
+│                                # ollama, CUDA DLL wheels, google-api-python-client,
+│                                # python-dateutil, tzdata)
+├── credentials.json            # NOT COMMITTED (gitignored). The Google OAuth client
+│                                # for the Calendar API. Identifies the app.
+├── token.json                  # NOT COMMITTED (gitignored). The live read-only grant
+│                                # to the real Google account - enough on its own to
+│                                # read the calendar. Written by
+│                                # scripts/google_calendar_auth.py.
 ├── config/
 │   ├── default_config.json     # Every setting, with defaults. Committed. GPU UUID,
 │   │                            # whisper model, hotkey, LLM model, and the
@@ -40,9 +47,24 @@ dawna/
 │   ├── check_file_management.py # The file-management containment rules: what
 │   │                            # _resolve_managed_path allows and refuses,
 │   │                            # incl. '..' escapes. Runs in a temp dir.
-│   └── check_confirm_queue.py  # Queued confirmations ("2 of 5") and the
-│                                # multi-round tool loop, against a scripted
-│                                # fake Ollama client.
+│   ├── check_confirm_queue.py  # Queued confirmations ("2 of 5") and the
+│   │                            # multi-round tool loop, against a scripted
+│   │                            # fake Ollama client.
+│   ├── check_headless_models.py # Guard: no headless tool may reach Opus. Builds
+│   │                            # each command with subprocess.run stubbed and
+│   │                            # asserts --model is present and not Opus.
+│   ├── check_calendar_cache.py # The prefetch cache: which questions may be
+│   │                            # served from a cached day, entry expiry, and
+│   │                            # the rollover past midnight.
+│   ├── check_calendar_dates.py # Python date resolution ("next Sunday" -> a real
+│   │                            # date) at two fixed "todays", event formatting,
+│   │                            # and that the Calendar query is bounded and
+│   │                            # fully paginated (against a fake service).
+│   ├── check_vault_routing.py  # Vault intent routing and note chunking.
+│   ├── measure_vault_retrieval.py # NEEDS OLLAMA. Scores a labelled query set to
+│   │                            # re-tune min_similarity.
+│   └── google_calendar_auth.py # NOT a test. The one-time, interactive Google
+│                                # sign-in that writes token.json. Run by hand.
 ├── src/assistant/
 │   ├── config.py                # Loads default_config.json, overlays settings.json
 │   ├── gpu.py                   # CUDA_VISIBLE_DEVICES pinning + nvidia pip-wheel DLL paths
@@ -62,6 +84,17 @@ dawna/
 │   │                              # (an Obsidian vault). sync_index/retrieve/
 │   │                              # add_note/write_self_knowledge. See
 │   │                              # "Persistent memory vault" below.
+│   ├── calendar_dates.py         # "next Sunday" -> a real date, in PYTHON. No
+│   │                              # imports from this project, no clock (today
+│   │                              # is injected), so every phrase is testable.
+│   │                              # See "Date resolution moved into Python".
+│   ├── google_calendar.py        # Direct, READ-ONLY Google Calendar REST access
+│   │                              # (calendar.readonly). Replaced the headless
+│   │                              # Claude subprocess for calendar lookups. Loads
+│   │                              # token.json; never runs the browser flow.
+│   ├── calendar_cache.py         # Background prefetch of today/tomorrow. Takes
+│   │                              # an injected fetch_day, which is what let the
+│   │                              # fetcher underneath it be swapped whole.
 │   ├── ollama_client.py          # One shared, reused ollama.Client per
 │   │                              # (host, timeout). Constructing one measured
 │   │                              # 0.254s - pure overhead that was being paid
@@ -73,11 +106,13 @@ dawna/
 │   │                              # management" below), open_app, web_search,
 │   │                              # calendar_events, create_calendar_event,
 │   │                              # delete_calendar_event, gmail_search,
-│   │                              # notion_search (the last 6 shell out to a
-│   │                              # headless Claude CLI call via the shared
+│   │                              # notion_search (these shell out to a headless
+│   │                              # Claude CLI call via the shared
 │   │                              # _run_headless_claude() helper - see
 │   │                              # "web_search" and "Calendar / Gmail /
-│   │                              # Notion connector tools" below), add_vault_note
+│   │                              # Notion connector tools" below; calendar_events
+│   │                              # now only does so as a FALLBACK, reading the
+│   │                              # Calendar API directly first), add_vault_note
 │   │                              # (confirm-gated write to the memory vault) and
 │   │                              # reset_memory (clears ConversationMemory only)
 │   ├── llm.py                    # The tool-calling loop: Ollama chat → execute any
@@ -508,12 +543,49 @@ speculatively:
   out explicitly to make any of this possible at all - see "The open_app
   allowlist" above and the config's own `_comment`.
 
-**Verified live** (not just unit-level): calculator+explorer and chrome+vscode,
-with window rects read back independently via a second ctypes script after
-each run to confirm they land exactly on the work-area halves - not just that
-`split_screen()` claimed success. **Not yet verified**: through the real
-`llm.run()` tool-calling path with a spoken request, or with genuine
-multi-window apps (Chrome/VS Code each only had one window during testing).
+**Two more bugs found via real spoken use (Tyson, 2026-08-18), both fixed:**
+
+- **`split_screen` only ever opened the LEFT app.** Asked for "Spotify on the
+  left, Chrome on the right", it opened Spotify and never touched Chrome at
+  all - not just mispositioned, never launched. Root cause: the original loop
+  processed left fully (launch, wait for process, find window) before even
+  looking at right, and returned immediately the moment left's window search
+  came back empty. Store/MSIX apps like Spotify route through
+  `explorer.exe`'s AppsFolder activation - an extra hop before the real
+  window renders - so the *process* can exist well before `_find_main_window`
+  can see anything, and that gap was enough to abort the whole call. Fixed by
+  splitting `split_screen()` into two full passes over both sides - launch
+  everything first, *then* look for windows - plus `_wait_for_window()`,
+  which polls `_find_main_window()` for up to `WINDOW_WAIT_SECONDS` (6s)
+  instead of checking once. Now a slow-to-render window on one side can never
+  prevent the other side from being launched.
+- **Discord landed full-screen instead of on its half.** Read back after a
+  real run: `GetWindowRect` reported `(-8,-8)-(1928,1048)` against a
+  1920x1080 screen - not close to the requested right half. `GetWindowPlacement`
+  told the real story: `rcNormalPosition` held the *exact* correct rect the
+  whole time, but `showCmd` was back to `SW_SHOWMAXIMIZED` - `SetWindowPos`
+  had genuinely succeeded, and Discord (Electron, custom titlebar, its own
+  window-state handling) re-maximized itself right afterward. `GetWindowRect`
+  alone can't distinguish this from a window that was simply never touched -
+  only `GetWindowPlacement`'s `showCmd` catches it. Fixed by making
+  `_snap_window()` verify and retry: restore + reposition, wait
+  `SNAP_SETTLE_SECONDS` (0.2s), check `showCmd` again, and repeat up to
+  `SNAP_MAX_ATTEMPTS` (3) if the window re-maximized itself. Verified live
+  against the exact broken Discord window: `showCmd` 3→1 and the final rect
+  landed exactly on the right half.
+
+**Verified live** (not just unit-level): calculator+explorer, chrome+vscode,
+chrome+discord, and calculator+chrome, with window rects **and** `showCmd`
+read back independently via a second ctypes script after each run to confirm
+they land exactly on the work-area halves in the *normal* (not maximized)
+state - not just that `split_screen()` claimed success. **Not yet verified**:
+through the real `llm.run()` tool-calling path with a spoken request, or with
+genuine multi-window apps (every test app so far only had one window). The
+Spotify test also surfaced its process exiting cleanly and untraced shortly
+after a successful launch+position - no crash event logged - which looks
+like an artifact of running Spotify inside this non-interactive automated
+test session rather than anything in `split_screen`; unconfirmed either way,
+worth another real spoken test against Spotify specifically.
 
 ## web_search — the first tool that leaves the machine
 
@@ -582,17 +654,251 @@ on PATH, build a
 list-form command so the spoken text is never shell-interpreted,
 `encoding="utf-8"`/`errors="replace"`, `cwd=tempfile.gettempdir()`,
 timeout/OSError handling) lives once in `tools._run_headless_claude(label,
-prompt, allowed_tools, timeout_seconds, cli)`. `label` (e.g. `"Web search"`,
-`"Calendar lookup"`) names the caller in any error string, since the model
-only ever sees this function's return value. Each tool builds its own prompt
-and passes its own `cfg["tools"][...]` block (`cli`, `allowed_tools`,
-`timeout_seconds`) - the same config shape `web_search` already used, just
-generalized. `_ONE_SHOT_INSTRUCTION` is appended to most of the newer tools'
+prompt, settings)`. `label` (e.g. `"Web search"`, `"Calendar lookup"`) names
+the caller in any error string, since the model only ever sees this function's
+return value. Each tool builds its own prompt and passes its own
+`cfg["tools"][...]` block straight through - the helper reads `cli`,
+`allowed_tools`, `timeout_seconds` and the optional `model` off it. It used to
+take those as five positional arguments; it takes the dict now so a new knob
+(like `model`) costs one line instead of a signature change at six call sites.
+
+### `model` — the per-tool latency lever, and the no-Opus guarantee (2026-08-20)
+
+**`--model` is always passed, never omitted.** The helper reads
+`settings["model"]` and falls back to `tools.DEFAULT_HEADLESS_MODEL`
+(`"sonnet"`) if a config block doesn't name one. That fallback is the point:
+omitting the flag makes the CLI use the signed-in account's default, which here
+is **Opus 5**, and Tyson's standing instruction is to never use it. The
+guarantee lives in Python rather than in the config file for the same reason as
+`open_app`'s allowlist and `_resolve_managed_path()` - **config keys are easy to
+forget, and a forgotten one used to mean silently running Opus.** That is not
+hypothetical: the first pass of this fix set `model` on two tools and left four
+(`web_search`, `gmail_search`, `create_calendar_event`, `delete_calendar_event`)
+falling through to Opus.
+
+`scripts/check_headless_models.py` is the regression guard. It stubs out
+`subprocess.run` and inspects the **command line each tool actually builds** -
+not the config file - asserting every tool passes `--model`, that none resolves
+to Opus, and that a config block with `model` deleted still lands on a safe
+default. Offline, no GPU/Ollama/network, about a second.
+
+Current assignment (benchmarked 3 trials per config, `docs/BUGS.md` has the
+numbers):
+
+| tool | model | why |
+|---|---|---|
+| `calendar_events` | `haiku` | measured correct 3/3 and fastest |
+| `notion_search` | `sonnet` | haiku **refused 2/3**; sonnet correct 3/3 |
+| `web_search` | `sonnet` | correct 3/3; timeout raised 90s → 120s to cover a measured 94.2s tail |
+| `gmail_search` | `sonnet` | safe floor, same shape as calendar |
+| `create_calendar_event` | `sonnet` | write tool - not put on haiku without live tests |
+| `delete_calendar_event` | `sonnet` | write tool - as above |
+
+Benchmarked latency, for reference:
+
+| tool | model | median | turns | correct |
+|---|---|---|---|---|
+| `notion_search` | account default (Opus 5) | 69.7s | 13 | 3/3 |
+| `notion_search` | **`sonnet`** + `_NOTION_LOOKUP_INSTRUCTION` | **18.3s** | 3 | 3/3 |
+| `calendar_events` | account default (Opus 5) | ~25s | 6 | 3/3 |
+| `calendar_events` | **`haiku`** | **20.8s** | 3 | 3/3 |
+| `notion_search` | `haiku` | 33.7s | 5 | **1/3 - REJECTED** |
+
+**The model is per-tool, deliberately, and it is not a "smaller is better"
+dial.** Haiku halved the Notion lookup and answered *"I don't have access to
+your Notion workspace"* in 2 of 3 trials - fast and wrong. The same model was
+correct 3/3 on the calendar lookup. So a model change here is a correctness
+change, and has to be measured over several trials like any other tool-calling
+change (CLAUDE.md's standing lesson). `web_search` was measured and
+deliberately left on the account default - see BUGS.md. `_ONE_SHOT_INSTRUCTION` is appended to most of the newer tools'
 prompts (not `web_search`'s, which has its own `_FRESHNESS_INSTRUCTION`, and
 not `delete_calendar_event`'s - see below for why): headless mode means Claude
 can never ask a clarifying follow-up, so this pushes it to make its best
 interpretation of anything ambiguous and say what it assumed, instead of
 hedging.
+
+## Calendar prefetch cache (2026-08-20)
+
+`src/assistant/calendar_cache.py`. Most calendar questions are about *today* or
+*tomorrow*, two days that can be fetched **before** they're asked for. A daemon
+thread (started in `main.py`, same reasoning as `_warm_up`) refreshes both;
+`calendar_events()` checks the cache first and falls through to the live lookup
+for anything else.
+
+> **Superseded in scale, not in design (2026-08-23).** This was built when a
+> live lookup cost ~19s through a headless-Claude subprocess, so the cache was
+> saving 19 seconds. The live path is now a direct Calendar API call well under
+> a second, and the cache saves a fraction of one. It stays because it costs
+> almost nothing — and the swap underneath it was a **one-line change in
+> `main.py` and nothing at all in this module**, which is exactly what the
+> injected `fetch_day` was for. See "Direct Google Calendar API" below.
+
+**Measured end-to-end through `llm.run()`: 1.6–3.3s, was ~21s.** 9/9 correct.
+
+Three decisions carry this design:
+
+**It caches EVENT DATA, never a finished sentence.** The obvious version —
+cache the answer to "what's on my calendar tomorrow" and replay it — is wrong,
+because that prose was written for one specific question. `calendar_day_listing`
+asks instead for `HH:MM-HH:MM Title` lines (or `NONE`), and the local model
+phrases them, which is what it already does for every other tool result. That
+this matters is demonstrable: **"Am I free tomorrow?" is answered correctly
+from the same cached listing** — a prose cache would have replayed a schedule
+readout at a yes/no question. It also means the payload shape survives the
+planned move to a direct Calendar API; only the fetcher underneath changes.
+
+**Staleness is disclosed, never hidden.** Every cached answer ends with which
+date it is and when it was checked (*"This is tomorrow's schedule, 2026-08-21,
+checked 12 minutes ago."*). This project has a logged stale-calendar bug and
+`tools.VOLATILE_TOOLS` exists to stop old calendar text being silently reused —
+a cache deliberately reintroduces that risk, so it says so out loud in the tool's
+**return value**, the one channel that only appears when the cache really served.
+
+**`day_for_query()` refuses whenever it isn't certain.** A miss just means a
+live lookup (harmless); a wrong hit serves the wrong day's events confidently. So
+any other weekday, date, month, range or open-ended word disqualifies the query
+outright — *"What's on today and Friday?"* goes live. It's pure Python with no
+clock or network, and `scripts/check_calendar_cache.py` tests it exhaustively
+(34 cases, ~1s, offline), including entry expiry, a **rollover past midnight**
+where "today" no longer means the fetched date, and a failing fetcher poisoning
+nothing.
+
+**Cost note, now historical.** The refresh runs whether or not you ask anything.
+While each one was 2 real Claude calls, a 10-minute interval cost ~$3.84 per
+8-hour day just to leave the app open, so the shipped interval was **30 minutes**
+(~$1.28/day). With `google_api` enabled a refresh is 2 free HTTP requests, and
+the interval dropped to **5 minutes**. If you ever set `google_api.enabled` to
+false, put `refresh_seconds`/`max_age_seconds` back to 1800/2700 or it quietly
+starts spending money again.
+
+## Direct Google Calendar API (2026-08-23)
+
+`src/assistant/google_calendar.py` + `src/assistant/calendar_dates.py`.
+Calendar **reads** no longer shell out to a headless Claude subprocess. They
+call the Google Calendar REST API directly.
+
+The subprocess worked, but it was an *agent* wrapped around what is really one
+bounded HTTP request: ~19s per lookup, ~90% of it the agent rather than the
+calendar, money per lookup, and the question left the machine. None of that is
+what this project is for.
+
+`calendar_events()` now has three paths, cheapest first:
+
+| Path | Cost | When |
+|---|---|---|
+| Prefetch cache | instant | question is entirely about today or tomorrow |
+| **Direct Calendar API** | well under 1s | `google_api.enabled`, any question |
+| Headless Claude | ~19s | API off, or a transient API failure |
+
+### Read-only is enforced by Google, not by this repo
+
+`SCOPES` is `calendar.readonly` and nothing else. The token in `token.json` is
+therefore *incapable* of writing — the API rejects a write regardless of what
+the code asks for. That is a harder guarantee than any check here could be, and
+it's the same instinct as `open_app`'s allowlist and `_resolve_managed_path()`:
+**Python binds, wording only pressures** — here, Google binds.
+
+`create_calendar_event` and `delete_calendar_event` deliberately **stay on the
+headless-Claude path**, so this token never needs a scope that can modify a
+calendar. That is a decision, not an oversight.
+
+### The OAuth flow never runs inside the assistant
+
+Authorising opens a browser and blocks until a human clicks something — inside
+the voice loop that is indistinguishable from a hang. So `google_calendar.py`
+only ever *loads* a token, refreshing it silently when the hour-long access
+token has expired. Getting the first one is a separate, deliberate act:
+`scripts/google_calendar_auth.py`. With no usable token the tool returns a
+sentence telling you to run that script, rather than blocking or pretending the
+day is empty.
+
+Setup is one-time and manual (Google Cloud project → enable Calendar API →
+consent screen → **publish the app** → Desktop-app OAuth client →
+`credentials.json` in the repo root). Publishing matters: while the app sits in
+"Testing", Google expires the refresh token after **7 days**, so Dawna would
+silently stop reading the calendar every week. The `RefreshError` message says
+exactly this, because that failure would otherwise be baffling.
+
+### Every selected calendar is read, not just `primary`
+
+`calendars: "selected"` reads every calendar ticked in the Google Calendar UI —
+what you'd see if you checked by hand. Reading only `primary` is a ready-made
+instance of this project's most-repeated failure: **confidently reporting an
+empty day when the events were somewhere the query never looked.**
+
+### The query is bounded and fully paginated — in code now
+
+The worst calendar bug logged here (docs/BUGS.md, Phase 4) was an unbounded,
+unpaginated query reporting a busy day as free because its events sat on page
+two. The old fix was `_CALENDAR_LOOKUP_INSTRUCTION`, a paragraph *asking* the
+model to bound and paginate. Now `events_in_range()` does both structurally:
+`timeMin`/`timeMax` from the resolved date range, `singleEvents=True` so
+recurring events expand into real occurrences, and a `nextPageToken` loop run to
+exhaustion. `scripts/check_calendar_dates.py` asserts all three against a fake
+service, offline.
+
+Duplicate detection moved the same way. `_duplicate_keys()` flags events sharing
+a title and exact times — **flagged, never merged**, since silent merging is how
+"two events were created as four" stayed invisible.
+
+### Other things the listing discloses rather than hides
+
+- A declined event is shown with `(you declined)`. Dropping it is how a listing
+  ends up quietly disagreeing with the app.
+- An event crossing midnight says `(ends Tuesday)`, and appears on the following
+  day marked `(continues)` — otherwise `20:00-02:00` reads as a six-hour event
+  that ended that morning.
+- In a multi-day span, **every day gets a heading, including empty ones**. An
+  omitted day reads as "I didn't check that day"; `No events` is an answer.
+
+### The output shape is unchanged on purpose
+
+The tool still returns `HH:MM-HH:MM Title` / `All day Title` lines — exactly
+what `_CALENDAR_LISTING_INSTRUCTION` used to ask Claude to produce. That is what
+lets `calendar_cache` store the same payload it always did, and it keeps the
+division of labour intact: **the tool returns data, `llm.py` phrases it.** Which
+is also why "am I free tomorrow?" and "what's on tomorrow?" both work from one
+fetch.
+
+## Date resolution moved into Python (2026-08-23)
+
+`src/assistant/calendar_dates.py`. `resolve(query, today) -> DateRange | None`.
+
+Every date phrase used to be resolved by a *model*. That is the root of two
+logged bug classes: the paginated empty day, and the stale follow-up where a
+second question was answered from the first one's text after the date had moved.
+A model deciding what "next Sunday" means is also **untestable** — the only way
+to check was to ask and look.
+
+Now the date is a value. `today` is injected rather than read from the clock, so
+every phrase this project has ever got wrong is pinned to a literal date at a
+fixed "today", forever — `scripts/check_calendar_dates.py`, ~60 cases, offline,
+about a second.
+
+**Two conventions are chosen here, because English does not settle them:**
+
+- A week runs **Monday to Sunday** (ISO). `next week` is that whole block.
+- **`next Friday` means the Friday of next week**; a bare `Friday` or
+  `this Friday` means the next Friday to come, today included.
+
+These differ by seven days and speakers genuinely disagree. What makes picking
+one safe is that **the resolved date is always disclosed in the answer**
+(*"Schedule for next Sunday (Sunday 30 August 2026):"*). If that disclosure ever
+stops appearing, the convention silently becomes a guess.
+
+Sunday gets one deliberate exception: by the Monday-to-Sunday rule, "this week"
+asked on a Sunday would be a single day and would almost certainly report an
+empty one. It runs through the *following* Sunday instead — erring toward
+showing too much, never toward a confident "nothing scheduled".
+
+**Anything it isn't confident about returns `None`**, which the caller reads as
+"use the default horizon" (`default_horizon_days`, 7) — never as "empty". Same
+instinct as `calendar_cache.day_for_query()`: a miss is cheap, a confident wrong
+day is the real bug. This is also why only **full** weekday names are matched:
+"sat", "sun", "wed" and "mon" are ordinary English words.
+
+`calendar_dates` imports nothing else from this project, on purpose. It's the
+one piece here with no clock, no network, and no model.
 
 ## Calendar / Gmail / Notion connector tools (Phase 4)
 
@@ -1149,24 +1455,57 @@ tool-misrouting class as the `open_app`/`drive_search` history elsewhere in
 this file. See docs/BUGS.md for the numbers.
 
 **How it works:**
-- `vault.sync_index(cfg)` scans `**/*.md` under the vault folder. Each note's
-  content is hashed; only a note that's new or whose hash has changed gets
-  sent through `nomic-embed-text` (a small local embedding model, pulled
-  separately via `ollama pull nomic-embed-text`) to get a vector. The index
-  (path → hash + vector) is persisted as `.dawna_index.json` inside the vault
-  folder itself. Called once at startup (`main.py::main()`), and again right
-  after any vault write, so a note added mid-session is retrievable
-  immediately rather than only after the next restart. **Not a live
-  file-watcher** - a note hand-edited in Obsidian while Dawna is already
-  running isn't picked up until the next sync.
-- `vault.retrieve(query, cfg)` embeds only the live query (one small call),
-  compares it against the already-computed note vectors with plain Python
-  cosine similarity, and returns the single best-matching note's full text if
-  it clears `memory.vault.min_similarity` - else `None`. This is why
-  embedding retrieval is fast regardless of vault size: the expensive part
-  (embedding note content) already happened in `sync_index`, so a turn only
-  ever pays for one small embedding call plus arithmetic, not a model
-  decision.
+- `vault._chunks(rel, text)` splits a note at its `##` headings, one chunk per
+  section, with the note's `#` title prepended to each ("Tyson - Hobbies", so a
+  bare heading isn't ambiguous). A note with no `##` stays a single chunk.
+  **This is load-bearing, not tidiness.** An embedding is one point
+  representing the *average* meaning of its input, so a note spanning identity,
+  hardware, projects, family and hobbies lands near none of them: "who is
+  Vivian" scored **0.389** against a note containing the sentence "Vivian -
+  Tyson's stepmom and the clinic manager", i.e. below threshold with the answer
+  sitting in the text. Chunked, the same query scores **0.520** against the
+  People section. See docs/BUGS.md.
+- `vault.sync_index(cfg)` scans `**/*.md`, hashes each note, and re-embeds only
+  notes that are new or changed - embedding every *section* of a changed note
+  through `nomic-embed-text` (pulled separately via
+  `ollama pull nomic-embed-text`). The index is persisted as
+  `.dawna_index.json` inside the vault folder and carries an `INDEX_VERSION`;
+  an index written by an older version (or an unreadable one) is discarded and
+  rebuilt rather than misread. Shape is `{version, notes: {rel: hash},
+  chunks: {rel#section: {note, text, vector}}}`. Called once at startup
+  (`main.py::main()`) and again right after any vault write. **Not a live
+  file-watcher** - a note hand-edited in Obsidian while Dawna is running isn't
+  picked up until the next sync.
+- `vault.route(query)` runs **before any similarity is computed** and is where
+  the correctness now lives. Similarity answers "how alike is this wording?",
+  but retrieval needs "should this memory be used?" - different questions, and
+  using the first to decide the second fails in both directions at once:
+  *"who am I"* scored 0.439 (correctly - it resembles nothing specific) and was
+  skipped, while *"what did I edit in Notion?"* scored 0.504 against a Projects
+  section that genuinely discusses Notion. **The false positive outscored the
+  true positive and both scores were right**, so no threshold separates them.
+  So `route()` handles the two cases similarity can't: recognised self-questions
+  → the profile note (`memory.vault.profile_note`), capability questions → the
+  generated capabilities note, and any question naming a tool domain (calendar,
+  email, Notion, files, apps, weather) → `None`, skipping memory entirely
+  because a tool's live answer beats any note. Same shape as
+  `calendar_cache.day_for_query()`: cheap deterministic matching that refuses
+  rather than guesses, and dependency-free so it can be tested exhaustively
+  (`scripts/check_vault_routing.py`, 44 cases, offline).
+- `vault.retrieve(query, cfg)` routes first, and only otherwise embeds the live
+  query and ranks it against the precomputed **section** vectors by cosine
+  similarity, returning that section's text (not the whole note) if it clears
+  `memory.vault.min_similarity`. Returning the section keeps the injection to a
+  few hundred characters instead of several thousand on every turn.
+  `dawna/capabilities.md` is **excluded from the similarity pool entirely** - it
+  names every tool, so it drifted toward every tool query and was the single
+  worst false positive measured (0.540); it's served by intent instead.
+  Retrieval stays fast regardless of vault size: the expensive part happened in
+  `sync_index`, so a turn pays one small embedding call plus arithmetic.
+- **`min_similarity` must be re-measured, not guessed**, as notes accumulate.
+  `scripts/measure_vault_retrieval.py` (needs Ollama) scores a labelled query
+  set and prints the separable range. As of 2026-08-20 it has **not** been run
+  against the chunked distribution, so the shipped 0.44 is stale.
 - `llm.run()` calls `vault.retrieve()` right after building the base message
   list (before `history`, after the system prompt) and, if it gets a note
   back, inserts it as one more system message **before the tool-calling loop
@@ -1216,6 +1555,30 @@ paired implementation in `tools.py`: it needs the running
 straight from `llm.run()`'s injected `reset_memory` callable (same pattern as
 `confirm`) - see `llm._build_dispatch_table`'s docstring.
 
+## Tools that were built and dropped
+
+Worth recording, because "why isn't there a tool for X?" otherwise gets
+rediscovered and rebuilt. Each of these existed and was removed on purpose.
+
+- **`run_shell_command`** — dropped in Phase 3 as not needed. It was also the
+  riskiest surface in the project (the Safety Rules still carry an allowlist
+  requirement for it, should it ever come back). Note Phase 5's file
+  management deliberately added a destructive surface back, which is why
+  `_resolve_managed_path()` and the quarantine folder exist.
+- **Volume control** — built with `pycaw` and working, then cut as unwanted.
+  `pycaw` is no longer a dependency.
+- **`send_text_request`** — dropped in Phase 3, never built out.
+- **`drive_search`** — built and tested, then dropped in Phase 4 because
+  `llm.run()` testing showed Ollama wouldn't reliably *call* it. The tool
+  worked; tool selection was the failure. Same class as the `open_app`
+  misrouting bug — see docs/BUGS.md.
+- **`search_files` was deprioritized in Phase 2, then un-deprioritized on
+  2026-08-17** and expanded into full file management. The diagnosis of why
+  it went cold is the useful part: it was a *dead end*, returning raw paths
+  you still had to go open by hand. Adding `open_file` is what made it worth
+  having. Its secondary weaknesses are **still open**: filename-only
+  matching, no recency ranking, and an unbounded recursive walk.
+
 ## Adding a new tool
 
 Three edits, all small — this is the pattern to copy:
@@ -1246,6 +1609,24 @@ what caught `drive_search` never getting called for some perfectly reasonable
 phrasings (see above). Calling the function directly only proves the function
 works, not that Ollama will ever choose to call it.
 
+### How many tools is too many?
+
+Measured, so it doesn't have to be guessed at: **toolset size is nearly free
+for latency** (+0.12s going from 4 to 64 tools) and conversation memory size
+is nearly free too (0.63s at 0 turns vs 0.66s at 30).
+
+What *does* degrade is **tool-choice accuracy, once tools become confusable** —
+100% correct selection up to 32 tools, dropping to 83% at 48+ when
+near-synonym tools were added (`get_current_time` lost to a fake `system_clock`
+3 times out of 3).
+
+So the constraint on growing the toolset is **distinctness, not size or
+brevity**. A 60th clearly-distinct tool costs almost nothing; a 10th tool that
+overlaps an existing one costs correctness. This project already has three
+logged bugs about the model calling the wrong tool (`open_app`,
+`drive_search`, `notion_search`-instead-of-fetch), so treat any new tool that
+sounds like an existing one as the risk, not the tool count.
+
 ## Where to change what
 
 | I want to... | Touch |
@@ -1257,6 +1638,9 @@ works, not that Ollama will ever choose to call it.
 | Change the LLM or point at a different Ollama | `config/default_config.json` → `llm.model` / `llm.ollama_url` |
 | Change the web search CLI/timeout | `config/default_config.json` → `tools.web_search` |
 | Change a connector tool's allowed MCP tools/timeout | `config/default_config.json` → `tools.calendar_events` / `create_calendar_event` / `delete_calendar_event` / `gmail_search` / `notion_search` |
+| Turn the direct Calendar API on/off, or point it at specific calendars | `config/default_config.json` → `tools.calendar_events.google_api` (`enabled`, `calendars`, `default_horizon_days`). Turning it off falls straight back to the headless-Claude path — but put `cache.refresh_seconds`/`max_age_seconds` back to 1800/2700 too, or the prefetch starts costing money again |
+| Re-authorise Google Calendar (or authorise it the first time) | Run `.venv\Scripts\python.exe scripts/google_calendar_auth.py` by hand. Never happens from inside the assistant — the browser flow would look like a hang |
+| Change what a date phrase means ("next Sunday", "this week") | `src/assistant/calendar_dates.py` → the `_rule_*` functions, then re-run `scripts/check_calendar_dates.py`. Both ambiguous conventions are documented in that module's docstring; changing one is a behaviour change, so add the case to the check script |
 | Add a brand-new tool | See "Adding a new tool" above — `tools.py` + `llm.py` |
 | Tune hallucination filtering | `src/assistant/transcriber.py` → `_KNOWN_HALLUCINATIONS` + the threshold values in config |
 | Change what happens after transcription | `main.py` → `_handle_utterance()` |

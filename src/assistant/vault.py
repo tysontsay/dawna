@@ -21,6 +21,7 @@ gets embedded per call. See docs/CODEBASE.md.
 import hashlib
 import json
 import logging
+import re
 from pathlib import Path
 
 from . import ollama_client
@@ -59,12 +60,34 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# Bumped whenever the index's SHAPE changes, so an index written by an older
+# version is thrown away and rebuilt rather than silently misread. Version 2
+# stores one vector per SECTION of a note instead of one per note - see
+# _chunks() for why that mattered. Version 3 keys notes by POSIX path, so
+# comparisons against constants like SELF_KNOWLEDGE_NOTE work on Windows.
+INDEX_VERSION = 3
+
+
+def _empty_index() -> dict:
+    return {"version": INDEX_VERSION, "notes": {}, "chunks": {}}
+
+
 def _load_index(cfg: dict) -> dict:
     path = _index_path(cfg)
     if path is None or not path.exists():
-        return {}
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        return _empty_index()
+    try:
+        with open(path, encoding="utf-8") as f:
+            index = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        # A truncated or hand-mangled index must never crash startup - the
+        # worst case is re-embedding every note, which is seconds of work.
+        log.warning("Vault: index unreadable - rebuilding from scratch")
+        return _empty_index()
+    if index.get("version") != INDEX_VERSION:
+        log.info("Vault: index written by an older version - rebuilding")
+        return _empty_index()
+    return index
 
 
 def _save_index(cfg: dict, index: dict) -> None:
@@ -95,6 +118,51 @@ def _embed(cfg: dict, text: str) -> list[float]:
     return response["embeddings"][0]
 
 
+def _chunks(rel: str, text: str) -> list[tuple[str, str]]:
+    """Split one note into (key, text) pairs, one per '##' section.
+
+    THE reason this exists: an embedding is a single point representing the
+    average meaning of whatever text it is given. A note covering seven
+    unrelated topics - identity, hardware, projects, family, hobbies - lands
+    at the average of all of them, which is close to none of them. Measured
+    on the real profile note: "who is Vivian" scored 0.389 against a note
+    containing the sentence "Vivian - Tyson's stepmom and the clinic
+    manager", i.e. below the retrieval threshold with the answer sitting
+    right there in the text. Split the identical text into sections and the
+    same query scores 0.520 against the People section. Nothing about the
+    embedding model changed; it was being asked to represent too much at
+    once. See docs/BUGS.md.
+
+    The note's '#' title is prepended to every chunk because a bare section
+    heading is ambiguous on its own - "Hobbies" could belong to anyone,
+    "Tyson - Hobbies" could not.
+
+    A note with no '##' headings stays a single chunk, which is both the
+    sensible default and what short notes (one fact, added by
+    add_vault_note) should do anyway.
+    """
+    title = next(
+        (line.lstrip("# ").strip() for line in text.splitlines() if line.startswith("# ")),
+        rel,
+    )
+    sections = re.split(r"^## ", text, flags=re.M)
+    if len(sections) == 1:
+        return [(rel, text)]
+
+    chunks = []
+    # sections[0] is whatever sits above the first '##' - the title and any
+    # preamble. Kept as its own chunk when it has real content, so a fact
+    # written before the first heading is not silently unindexed.
+    preamble = sections[0].strip()
+    if len(preamble.splitlines()) > 1:
+        chunks.append((f"{rel}#", preamble))
+    for section in sections[1:]:
+        heading, _, body = section.partition("\n")
+        heading = heading.strip()
+        chunks.append((f"{rel}#{heading}", f"{title} - {heading}\n{body.strip()}"))
+    return chunks
+
+
 def sync_index(cfg: dict) -> None:
     """(Re)embed every vault note whose content is new or has changed since
     the last sync, and drop index entries for notes that no longer exist.
@@ -114,18 +182,38 @@ def sync_index(cfg: dict) -> None:
     index = _load_index(cfg)
     seen = set()
     for note_path in folder.rglob("*.md"):
-        rel = str(note_path.relative_to(folder))
+        # as_posix(), NOT str(): on Windows str() yields backslashes, which
+        # silently broke every comparison against a forward-slash constant -
+        # SELF_KNOWLEDGE_NOTE ("dawna/capabilities.md") never matched, so the
+        # capabilities note kept competing on similarity despite being
+        # explicitly excluded. Keys are platform-independent now.
+        rel = note_path.relative_to(folder).as_posix()
         seen.add(rel)
         text = note_path.read_text(encoding="utf-8")
         content_hash = _hash(text)
-        existing = index.get(rel)
-        if existing and existing["hash"] == content_hash:
+        if index["notes"].get(rel) == content_hash:
             continue
-        index[rel] = {"hash": content_hash, "vector": _embed(cfg, text)}
-        log.info("Vault: (re)embedded %s", rel)
 
-    for rel in [r for r in index if r not in seen]:
-        del index[rel]
+        # The note changed (or is new), so drop all of its old sections
+        # before re-adding - otherwise a renamed or deleted heading would
+        # leave an orphaned chunk in the index forever.
+        for key in [k for k, c in index["chunks"].items() if c["note"] == rel]:
+            del index["chunks"][key]
+
+        for key, chunk_text in _chunks(rel, text):
+            index["chunks"][key] = {
+                "note": rel,
+                "text": chunk_text,
+                "vector": _embed(cfg, chunk_text),
+            }
+        index["notes"][rel] = content_hash
+        log.info("Vault: (re)embedded %s (%d sections)", rel,
+                 sum(1 for c in index["chunks"].values() if c["note"] == rel))
+
+    for rel in [r for r in index["notes"] if r not in seen]:
+        del index["notes"][rel]
+        for key in [k for k, c in index["chunks"].items() if c["note"] == rel]:
+            del index["chunks"][key]
         log.info("Vault: dropped %s from index (note no longer exists)", rel)
 
     _save_index(cfg, index)
@@ -140,34 +228,167 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+# --- routing, which happens BEFORE any similarity is computed -------------
+#
+# Similarity answers "how alike is this wording?". What retrieval actually
+# needs to know is "should this memory be used?". Those are different
+# questions, and measuring the first to decide the second fails in two
+# directions at once - both of which were measured on the real vault:
+#
+#   "who am I"                        -> 0.439, correctly judged to resemble
+#                                       nothing in particular, so memory was
+#                                       skipped. But memory is exactly what
+#                                       should answer it.
+#   "what did I edit in Notion?"      -> 0.504 against the Projects section,
+#                                       which really does discuss Notion. But
+#                                       notion_search should answer it, not a
+#                                       note written weeks ago.
+#
+# The false positive outscored the true positive and BOTH scores were right,
+# so no threshold can separate them. The fix is not a better number, it's to
+# stop asking similarity to make this call: recognise the two intents that
+# similarity provably cannot handle, and let it rank only what's left - which
+# is specific factual lookups, the thing it is genuinely good at ("who is
+# Vivian" 0.520, "what GPU do I use" 0.550). Same shape as
+# calendar_cache.day_for_query(): cheap deterministic matching first, and it
+# refuses rather than guesses. See docs/BUGS.md.
+
+# A question naming one of these is a job for a TOOL, and the tool's live
+# answer beats anything a note can say. Memory is skipped entirely.
+_TOOL_DOMAIN_PATTERNS = (
+    r"\bcalendar\b", r"\bschedule\b", r"\bmeeting\b", r"\bappointment\b",
+    r"\bemail\b", r"\bemails\b", r"\bgmail\b", r"\binbox\b", r"\bunread\b",
+    r"\bnotion\b",
+    r"\bfile\b", r"\bfiles\b", r"\bfolder\b", r"\bdocument\b",
+    r"\bopen\b", r"\blaunch\b", r"\bsplit\b",
+    r"\bweather\b", r"\bsearch the web\b", r"\bgoogle\b",
+    r"\bwhat time\b", r"\btoday\b", r"\btomorrow\b",
+)
+
+# "Tell me about myself" - vague by nature, so it scores low against every
+# specific passage. The whole profile is the right answer.
+_PROFILE_INTENT_PATTERNS = (
+    r"\bwho am i\b",
+    r"\bwhat do you know about me\b",
+    r"\bwhat do you know about myself\b",
+    r"\btell me about me\b",
+    r"\btell me about myself\b",
+    r"\bwhat have you got on me\b",
+    r"\bwhat's in your memory\b",
+    r"\bwhat do you remember about me\b",
+)
+
+# Questions about Dawna herself. Served from the generated capabilities note
+# by intent, and that note is kept OUT of the similarity pool entirely - it
+# lists every tool by name, so it is semantically close to every tool query
+# and was the single worst false positive measured (0.540).
+_CAPABILITY_INTENT_PATTERNS = (
+    r"\bwhat can you do\b",
+    r"\bwhat are you able to\b",
+    r"\bwhat tools do you have\b",
+    r"\byour capabilities\b",
+    r"\bwhat are your (?:tools|abilities|capabilities|features)\b",
+    r"\bcan you help me with\b",
+    r"\bwhat do you do\b",
+)
+
+ROUTE_TOOL = "tool"
+ROUTE_PROFILE = "profile"
+ROUTE_CAPABILITIES = "capabilities"
+
+
+def _matches(text: str, patterns: tuple[str, ...]) -> bool:
+    return any(re.search(p, text) for p in patterns)
+
+
+def route(query: str) -> str | None:
+    """Which fixed answer this question wants, or None to fall through to
+    similarity ranking.
+
+    Order matters. The intent checks run BEFORE the tool-domain check,
+    because "what can you do" legitimately contains no tool word but
+    "what do you know about me" could plausibly pick one up from an
+    unrelated clause - and an intent match is a much stronger signal than a
+    stray keyword. Kept dependency-free (no clock, no network, no config)
+    so it can be tested exhaustively - see scripts/check_vault_routing.py.
+    """
+    text = query.lower()
+    if _matches(text, _CAPABILITY_INTENT_PATTERNS):
+        return ROUTE_CAPABILITIES
+    if _matches(text, _PROFILE_INTENT_PATTERNS):
+        return ROUTE_PROFILE
+    if _matches(text, _TOOL_DOMAIN_PATTERNS):
+        return ROUTE_TOOL
+    return None
+
+
+def _profile_note(cfg: dict) -> str:
+    settings = _settings(cfg) or {}
+    return settings.get("profile_note", "people/tyson.md")
+
+
+def _read_note(cfg: dict, rel: str) -> str | None:
+    folder = _vault_folder(cfg)
+    if folder is None:
+        return None
+    path = folder / rel
+    if not path.exists():
+        return None
+    return path.read_text(encoding="utf-8")
+
+
 def retrieve(query: str, cfg: dict) -> str | None:
-    """The single best-matching note's content, or None if nothing clears
-    memory.vault.min_similarity (including "no vault configured" and "vault
-    is empty"). The comparison is plain arithmetic against vectors already
-    computed by sync_index() - only the query itself gets embedded here, so
-    this stays fast regardless of vault size."""
+    """The best memory to answer this question with, or None for "use no
+    memory" (which also covers no vault configured and an empty vault).
+
+    Three paths, in order: a recognised intent is served directly, a
+    tool-domain question gets nothing, and anything else is ranked by
+    similarity across note SECTIONS. Only the query is embedded here -
+    section vectors are precomputed by sync_index() - so this stays fast
+    regardless of vault size.
+    """
     folder = _vault_folder(cfg)
     settings = _settings(cfg)
     if folder is None or not settings:
         return None
 
+    destination = route(query)
+    if destination == ROUTE_TOOL:
+        log.info("Vault: skipped (a tool answers this)")
+        return None
+    if destination == ROUTE_CAPABILITIES:
+        log.info("Vault: routed to %s by intent", SELF_KNOWLEDGE_NOTE)
+        return _read_note(cfg, SELF_KNOWLEDGE_NOTE)
+    if destination == ROUTE_PROFILE:
+        rel = _profile_note(cfg)
+        log.info("Vault: routed to %s by intent", rel)
+        return _read_note(cfg, rel)
+
     index = _load_index(cfg)
-    if not index:
+    if not index["chunks"]:
         return None
 
     query_vector = _embed(cfg, query)
 
-    best_rel, best_score = None, -1.0
-    for rel, entry in index.items():
-        score = _cosine_similarity(query_vector, entry["vector"])
+    best_key, best_score = None, -1.0
+    for key, chunk in index["chunks"].items():
+        # The capabilities note is served by intent above and deliberately
+        # never competes on similarity - it names every tool, so it drifts
+        # toward every tool question.
+        if chunk["note"] == SELF_KNOWLEDGE_NOTE:
+            continue
+        score = _cosine_similarity(query_vector, chunk["vector"])
         if score > best_score:
-            best_rel, best_score = rel, score
+            best_key, best_score = key, score
 
-    if best_rel is None or best_score < settings.get("min_similarity", 0.5):
+    if best_key is None or best_score < settings.get("min_similarity", 0.5):
         return None
 
-    log.info("Vault: retrieved %s (similarity %.3f)", best_rel, best_score)
-    return (folder / best_rel).read_text(encoding="utf-8")
+    log.info("Vault: retrieved %s (similarity %.3f)", best_key, best_score)
+    # The SECTION, not the whole note: it's what actually matched, and it
+    # keeps the injection to a few hundred characters instead of several
+    # thousand on every turn.
+    return index["chunks"][best_key]["text"]
 
 
 # The one note in the vault that Dawna writes herself, wholesale, every

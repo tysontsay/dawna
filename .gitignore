@@ -9,6 +9,12 @@ venv/
 config/settings.json
 .env
 
+# Google OAuth — NEVER commit these.
+# credentials.json identifies the app; token.json is a live grant to the
+# real Google account and is enough on its own to read the calendar.
+credentials.json
+token.json
+
 # Model caches (models download on first run)
 models/
 *.bin

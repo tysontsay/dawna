@@ -36,6 +36,7 @@
     "vault": {
       "folder": "C:\\Users\\tyson\\Dawna Memory Vault",
       "embedding_model": "nomic-embed-text",
+      "profile_note": "people/tyson.md",
       "min_similarity": 0.44,
       "_comment": "Persistent, cross-session memory (src/assistant/vault.py) - separate from the short-term buffer above, which still resets on restart/idle. A plain folder of markdown notes (an Obsidian vault); Dawna reads from it on every turn via embedding retrieval and writes to it only through the confirm-gated add_vault_note tool, never automatically. One note (dawna/capabilities.md) is the exception: Dawna regenerates it herself at every startup from the real tool registry, so 'what can you do' stays grounded - do not hand-edit it. min_similarity of 0.44 is MEASURED against the real distribution, re-tuned 2026-08-18 after capabilities.md was added (was 0.42, which then let an unrelated sourdough question through at 0.428). Current spread: lowest true positive 'what kind of code style do I prefer' 0.449, highest false positive 'how do I make sourdough bread' 0.428 - so 0.44 sits in a ~0.02 gap. THAT GAP IS NARROW because the vault only has two notes; re-measure and re-tune as real notes accumulate rather than assuming this number keeps holding. Requires 'ollama pull nomic-embed-text' (~274MB, pulled 2026-08-17)."
     }
@@ -69,9 +70,10 @@
     },
     "web_search": {
       "cli": "claude",
+      "model": "sonnet",
       "allowed_tools": "WebSearch,WebFetch",
-      "timeout_seconds": 90,
-      "_comment": "web_search shells out to the Claude Code CLI in headless mode (claude -p '<query>'). allowed_tools is the ONLY thing authorised to run - in headless mode there is no human to approve tool use, so anything not listed here simply cannot fire. WebSearch alone returns cached search-engine snippets, which for time-sensitive queries (weather) can be stale by hours or reflect the wrong time of day - confirmed when it reported 83F for New York at 5am, actually a stale afternoon-high snippet. WebFetch lets it read a live, timestamped page to verify, which fixed that (correct answer: 67F, timestamped 5:15am). Requires the Claude Code CLI installed and signed in."
+      "timeout_seconds": 120,
+      "_comment": "web_search shells out to the Claude Code CLI in headless mode (claude -p '<query>'). allowed_tools is the ONLY thing authorised to run - in headless mode there is no human to approve tool use, so anything not listed here simply cannot fire. WebSearch alone returns cached search-engine snippets, which for time-sensitive queries (weather) can be stale by hours or reflect the wrong time of day - confirmed when it reported 83F for New York at 5am, actually a stale afternoon-high snippet. WebFetch lets it read a live, timestamped page to verify, which fixed that (correct answer: 67F, timestamped 5:15am). Requires the Claude Code CLI installed and signed in. model/timeout changed 2026-08-20: this tool used to pass no model at all and so ran on the account default (Opus 5). Benchmarking (3 trials, docs/BUGS.md) put sonnet at a 27.9s median vs Opus's 32.7s with correct answers 3/3 - but ONE sonnet trial took 94.2s, past the old 90s timeout, which in the real app is a hard failure ('Web search timed out after 90s'), not a slow answer. That tail is why sonnet was initially left off. It is on now because Opus is not an option (Tyson's call), so the timeout was raised to 120s to match notion_search and cover the measured worst case with headroom. Web search is inherently the most variable tool here - it waits on whatever website it fetches - so if timeouts show up in real use, raise this again rather than assuming the model is at fault."
     },
     "search_files": {
       "roots": [
@@ -93,24 +95,44 @@
     },
     "calendar_events": {
       "cli": "claude",
+      "model": "haiku",
+      "google_api": {
+        "enabled": true,
+        "credentials_path": "credentials.json",
+        "token_path": "token.json",
+        "calendars": "selected",
+        "default_horizon_days": 7,
+        "max_events": 200,
+        "timeout_seconds": 15,
+        "_comment": "Direct Google Calendar REST access (src/assistant/google_calendar.py), added 2026-08-23, replacing the headless-Claude subprocess for READS. The subprocess measured ~19s per lookup with about 90% of that being the agent rather than the calendar; this is one bounded HTTP request. It also costs nothing per lookup and the question no longer leaves this machine. Set enabled=false to go straight back to the headless path - nothing else needs changing. SCOPE IS calendar.readonly AND THAT IS THE POINT: Google itself refuses a write with this token, which is a harder guarantee than any check in this repo. create_calendar_event and delete_calendar_event deliberately stay on the headless path so this token never needs a scope that can modify a calendar. Needs credentials.json in the repo root and a one-time 'python scripts/google_calendar_auth.py' - both gitignored. calendars: 'selected' reads every calendar ticked in the Google Calendar UI, which is what the user would see if they checked by hand; reading only 'primary' is a ready-made version of this project's recurring 'confidently reports an empty day' bug. Pass a list of calendar IDs instead to pin it. default_horizon_days is what a question naming no date at all ('what's on my calendar?') means. timeout_seconds is a real socket timeout - build(credentials=...) makes a transport with NO timeout, which inside the voice loop would hang rather than fail in words."
+      },
+      "cache": {
+        "enabled": true,
+        "refresh_seconds": 300,
+        "max_age_seconds": 900,
+        "_comment": "Background prefetch of TODAY and TOMORROW only (src/assistant/calendar_cache.py), added 2026-08-20 because a live calendar lookup costs ~19s and roughly 90% of that is the headless-Claude agent rather than the calendar data. Those two days cover most calendar questions and can be fetched before they are asked for, so the common case answers instantly; every other question (a named weekday, a date, a range) falls through to the normal live lookup. What is cached is the day's EVENTS AS A LISTING, never a finished sentence - a cached sentence only answers the question it was written for, whereas a listing can answer anything about that day, and it is the same payload shape a direct Calendar API would produce later. max_age_seconds is deliberately LONGER than refresh_seconds so one failed refresh degrades the stated freshness instead of dumping the next question onto the 19s path. Staleness is disclosed, never hidden: every cached answer ends with which date it is and when it was checked, because this project already has a logged stale-calendar bug and tools.VOLATILE_TOOLS exists to stop exactly this kind of reuse going unnoticed. Set enabled=false to turn the whole thing off and always go live. ON THE REFRESH INTERVAL: this used to be 30 minutes because every refresh was 2 real headless-Claude calls (~$0.04 each, ~53s wall for both days), which worked out at ~$1.28 per 8-hour day of just leaving the app open. With google_api enabled a refresh is 2 free HTTP requests taking well under a second, so it dropped to 5 minutes on 2026-08-23 and the cache now exists to shave a fraction of a second rather than 19 of them. If you set google_api.enabled to false, put this back to 1800/2700 or it will quietly start spending money again."
+      },
       "allowed_tools": "mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__search_events,mcp__claude_ai_Google_Calendar__list_calendars",
       "timeout_seconds": 90,
-      "_comment": "Read-only Calendar lookup, same headless-CLI pattern as web_search. allowed_tools names verified live (see docs/BUGS.md/CLAUDE.md Phase 4)."
+      "_comment": "Read-only Calendar lookup, same headless-CLI pattern as web_search. allowed_tools names verified live (see docs/BUGS.md/CLAUDE.md Phase 4). model added 2026-08-20 after benchmarking every connector tool 3 trials deep: with no model set the CLI used this account's default (Opus 5), which measured 29.7s median / 6 turns / $0.27 per lookup. haiku measured 14.6s median / 3 turns / $0.04 with an identical, correct answer 3/3 - a 2x speedup for a lookup that is really just 'read a bounded date range and report it'. THE MODEL IS PER-TOOL AND NOT A GLOBAL SETTING because the same benchmark had haiku REFUSE the Notion lookup 2 of 3 times ('I don't have access to your Notion workspace') - see notion_search below. Remove this line to go back to the account default."
     },
     "create_calendar_event": {
       "cli": "claude",
+      "model": "sonnet",
       "allowed_tools": "mcp__claude_ai_Google_Calendar__create_event,mcp__claude_ai_Google_Calendar__list_calendars",
       "timeout_seconds": 90,
       "_comment": "Writes a real event - gated by a typed y/n confirmation in create_calendar_event() before this ever runs. allowed_tools deliberately excludes list_events/search_events/delete - creation only. Tool name verified live (it does create events), but the duplicate-event fix (_NO_DUPLICATE_INSTRUCTION) has NOT been re-verified live yet - see docs/BUGS.md."
     },
     "delete_calendar_event": {
       "cli": "claude",
+      "model": "sonnet",
       "allowed_tools": "mcp__claude_ai_Google_Calendar__search_events,mcp__claude_ai_Google_Calendar__list_events,mcp__claude_ai_Google_Calendar__list_calendars,mcp__claude_ai_Google_Calendar__delete_event",
       "timeout_seconds": 90,
       "_comment": "Deletes a real event - gated by a typed y/n confirmation in delete_calendar_event() before this ever runs. Grants search/list so Claude can find the event to delete, plus delete_event - deliberately excludes create_event/update_event to keep this tool scoped to deletion only. allowed_tools NAMES ARE UNVERIFIED - not yet tested live. Verify against a disposable test event before trusting it on anything you care about."
     },
     "gmail_search": {
       "cli": "claude",
+      "model": "sonnet",
       "allowed_tools": "mcp__claude_ai_Gmail__search_threads,mcp__claude_ai_Gmail__get_thread,mcp__claude_ai_Gmail__get_message",
       "timeout_seconds": 90,
       "_comment": "Read-only Gmail search/read - deliberately excludes send_message, reply, forward, trash, label, and draft tools. allowed_tools NAMES ARE UNVERIFIED, same caveat as calendar_events above."
@@ -119,7 +141,8 @@
       "cli": "claude",
       "allowed_tools": "mcp__claude_ai_Notion__notion-search,mcp__claude_ai_Notion__notion-fetch,mcp__claude_ai_Notion__notion-list-recent-pages,mcp__claude_ai_Notion__notion-query-data-sources",
       "timeout_seconds": 120,
-      "_comment": "Read-only Notion search/read, same headless-CLI pattern as gmail_search. Note the name shape: underscores up to the server ('mcp__claude_ai_Notion__'), then HYPHENS inside the tool name, unlike the all-underscore Google connector tools. search finds pages, fetch reads one, list-recent-pages covers 'what did I just edit', query-data-sources covers Notion databases. Deliberately excludes every write tool (create-pages, update-page, duplicate-page, move-pages, create-comment, create-database, update-data-source). Timeout is 120s not 90s: search-then-fetch is two round trips to Notion, so it runs longer than a Gmail or Calendar lookup."
+      "model": "sonnet",
+      "_comment": "Read-only Notion search/read, same headless-CLI pattern as gmail_search. model added 2026-08-20, and this was the SLOWEST tool in the project: on the account default (Opus 5) it measured 62.6s median and 13 tool-calling turns, because nothing scoped the lookup so it searched, then opened page after page. sonnet measured 34.4s median / 3 turns / correct 3/3 alongside _NOTION_LOOKUP_INSTRUCTION (tools.py). haiku was tried first and is DELIBERATELY NOT USED: it was faster still (33.7s) but answered 'I don't have access to your Notion workspace' in 2 of 3 trials - fast and wrong. That is the same lesson as the open_app and drive_search bugs, so re-measure correctness, not just latency, before changing this. Note the name shape: underscores up to the server ('mcp__claude_ai_Notion__'), then HYPHENS inside the tool name, unlike the all-underscore Google connector tools. search finds pages, fetch reads one, list-recent-pages covers 'what did I just edit', query-data-sources covers Notion databases. Deliberately excludes every write tool (create-pages, update-page, duplicate-page, move-pages, create-comment, create-database, update-data-source). Timeout is 120s not 90s: search-then-fetch is two round trips to Notion, so it runs longer than a Gmail or Calendar lookup."
     }
   }
 }

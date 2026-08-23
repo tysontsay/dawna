@@ -11,6 +11,364 @@ Newest first.
 
 ---
 
+## Calendar reads left the machine, cost money, and took 19s to do one HTTP request (2026-08-23)
+
+Not a bug report so much as the retirement of two bug *classes*. Worth logging
+here because the fix is structural, and because one genuine defect was found
+while doing it.
+
+### What was wrong
+
+`calendar_events` shelled out to a headless Claude subprocess. Measured ~19s per
+lookup, of which **~90% was the agent rather than the calendar** — the actual
+work is one bounded HTTP request. It also billed per lookup, and sent the
+question off this machine, which is the opposite of what this project is for.
+
+Underneath that sat the real problem: **a model was deciding what dates the
+question meant.** Two logged bugs came directly from that:
+
+- *"`calendar_events` reported a busy day as empty" (Phase 4)* — an unbounded,
+  paginated query where the asked-about day fell on page two.
+- *"The second calendar question answered from memory" (2026-08-19)* — a
+  follow-up answered from the previous turn's text after the date had moved.
+
+Both were "fixed" with prose: `_CALENDAR_LOOKUP_INSTRUCTION` *asks* the model to
+bound its query and follow `nextPageToken`. That is pressure, not a guarantee —
+and the standing rule in CLAUDE.md is that only Python binds.
+
+### The fix
+
+`src/assistant/google_calendar.py` reads the Calendar REST API directly, and
+`src/assistant/calendar_dates.py` resolves the date **in Python** before any
+request is made. Full design in docs/CODEBASE.md; the parts that matter here:
+
+- The window is `timeMin`/`timeMax` from a resolved `DateRange`, `nextPageToken`
+  followed to exhaustion, `singleEvents=True`. The page-two bug can no longer be
+  expressed.
+- Duplicate detection is `_duplicate_keys()` — flagged, never merged — replacing
+  the paragraph that used to ask Claude to mention duplicates.
+- Scope is `calendar.readonly`, so **Google refuses a write with this token**.
+  The write tools stay on the headless path rather than widen it.
+- The OAuth browser flow is a separate hand-run script. Inside the voice loop it
+  would be indistinguishable from a hang.
+
+The whole point: `scripts/check_calendar_dates.py` now pins ~60 date phrases to
+literal dates at a fixed "today", offline, in about a second. **Previously the
+only way to check what "next Sunday" resolved to was to ask a model and look.**
+
+### The defect found while building it: Windows ships no time zone database
+
+`zoneinfo.ZoneInfo("America/Los_Angeles")` raises `ZoneInfoNotFoundError` on
+Windows unless the `tzdata` package is installed — Windows has no system IANA
+database. Bounding a day means knowing where midnight is *in the calendar's own
+time zone*, so this is load-bearing, not incidental.
+
+Two things made it nastier than it looks. It fails at the *first real lookup*,
+not at import, so it would have surfaced as a broken calendar rather than a
+missing dependency. And **the obvious fallback is itself the bug**: the original
+code fell back to `ZoneInfo("UTC")`, which raises for exactly the same reason.
+The fallback is now `datetime.timezone.utc`, which is built in and cannot fail.
+`tzdata` is in `requirements.txt` with the reason attached. On Linux or macOS
+this would have passed silently and shipped.
+
+### Also worth not re-deriving
+
+- `build(credentials=...)` creates a transport with **no timeout at all** —
+  the same shape as the `ollama.Client(timeout=None)` hang logged on 2026-08-18.
+  A socket timeout needs `google_auth_httplib2.AuthorizedHttp` with an explicit
+  `httplib2.Http(timeout=...)`, which is why that package is a dependency.
+- `static_discovery=True` avoids fetching the API description over the network
+  on first build.
+- Reading only `primary` would silently miss events on other calendars —
+  a ready-made rerun of "confidently reports an empty day". `calendars:
+  "selected"` reads everything ticked in the Google Calendar UI.
+- Google expires refresh tokens after **7 days** while an OAuth app is in
+  "Testing". Publishing the app is what stops Dawna quietly dying weekly; the
+  `RefreshError` message says so, because otherwise that failure is baffling.
+- The prefetch cache needed **no change at all** — `fetch_day` was injected for
+  exactly this. `refresh_seconds` dropped 1800 → 300 now that a refresh is free.
+
+### Status
+
+**Offline: verified.** All 8 check scripts pass, including two new guards — that
+the query is bounded and fully paginated (fake service), and that with
+`google_api` enabled a calendar lookup shells out to **no subprocess at all**.
+
+**Live: NOT YET VERIFIED.** At the time of writing `credentials.json` does not
+exist on this machine, so nothing here has touched a real Google account. The
+following are unproven and should be checked before this is trusted:
+
+- the OAuth flow completing and `token.json` being written
+- the measured latency (the claim is "well under 1s"; it has not been timed)
+- that "selected" picks up the calendars Tyson's events actually live on
+- a silent token refresh after the first hour
+- a real spoken round trip through the hotkey/UI path
+
+---
+
+## Vault retrieval scored 11/29 once the profile note got real (2026-08-20)
+
+**Symptom.** Tyson supplied a realistic ~5KB profile note - identity, work,
+technical, projects, people, routines, hobbies - to replace the 575-byte
+placeholder. Retrieval collapsed: **11 of 29 test queries correct**. Fourteen
+of fifteen questions *about him* failed to retrieve his own profile.
+
+**The measurement that identified the cause.** Scores grouped by what should
+have happened:
+
+| class | min | median | max |
+|---|---|---|---|
+| PROFILE (should find tyson.md) | 0.367 | **0.404** | 0.480 |
+| NONE (should find nothing) | 0.305 | **0.425** | 0.540 |
+
+**The classes are inverted** - queries that should match scored *lower* than
+queries that should not. No value of `min_similarity` can separate that, so
+this was never a tuning problem.
+
+### Cause 1: one vector per FILE, when a file holds many topics
+
+An embedding is a single point representing the average meaning of its input.
+A note spanning chess, Next.js, Comme des Garcons and GPUs lands at the
+centroid of all of them, which is near none of them.
+
+The clean proof: **"who is Vivian" scored 0.389 against a note containing the
+sentence "Vivian - Tyson's stepmom and the clinic manager."** The answer was
+in the text and it still fell below threshold. Split the *identical* text into
+`##` sections - same embedding model, same query, same words - and it scores
+**0.520** against the People section. The model understood it all along; it
+was being asked to represent too much at once.
+
+Chunking fixed the ranking across the board, and the right section is picked
+every time:
+
+| query | before | after | section found |
+|---|---|---|---|
+| who is Vivian | 0.389 | **0.520** | People |
+| am I good at chess | 0.356 | **0.530** | Hobbies |
+| what GPU do I use | 0.451 | **0.550** | Technical |
+| when do I wake up | 0.339 | **0.506** | Routines |
+
+PROFILE median went 0.404 -> 0.494. It also shrank the injection from ~5000
+characters to a few hundred per turn.
+
+### Cause 2: similarity was being asked a question it does not answer
+
+Chunking alone was **not** enough - still a -0.065 overlap. The remaining
+failures show why, and they are structural:
+
+- **"who am I" -> 0.439.** Vague by nature, so it genuinely resembles no
+  specific passage. Correct measurement, wrong conclusion: memory is exactly
+  what should answer it.
+- **"what did I edit in Notion recently?" -> 0.504** against the Projects
+  section, which really does discuss Notion. Correct measurement, wrong
+  conclusion: `notion_search` should answer it, not a note from weeks ago.
+
+The false positive outscored the true positive and **both scores were right**.
+Similarity measures how alike two pieces of wording are; relevance is whether
+the text should be used to answer. Those are different questions, and using
+the first to decide the second fails in both directions at once.
+
+**Fix: route before ranking** (`vault.route()`), the same shape as
+`calendar_cache.day_for_query()` - cheap deterministic matching that refuses
+rather than guesses. Recognised self-questions ("who am I", "what do you know
+about me") are served the profile note directly; capability questions ("what
+can you do") are served the generated capabilities note; a question naming a
+tool domain (calendar, email, Notion, files, apps, weather) skips memory
+entirely. Similarity then ranks only what is left, which is specific factual
+lookups - the thing it is demonstrably good at.
+
+`dawna/capabilities.md` is also **excluded from the similarity pool entirely**.
+It lists every tool by name, so it drifts toward every tool query and was the
+single worst false positive measured (0.540). It answers an intent, not a
+topic, so it is served by intent and never competes on score.
+
+### Also tested and rejected: nomic-embed-text task prefixes
+
+`_embed()` passes raw text with no `search_document:` / `search_query:`
+prefix, and uses the same call for both sides - which nomic-embed-text's
+training says is wrong. It looked like a free win. It is not:
+
+| configuration | HIT min | HIT median | MISS max | gap |
+|---|---|---|---|---|
+| one-note / no-prefix | 0.367 | 0.408 | 0.540 | -0.173 |
+| one-note / prefixed | 0.400 | 0.502 | 0.631 | -0.231 |
+| **chunked / no-prefix** | **0.439** | **0.496** | **0.540** | **-0.101** |
+| chunked / prefixed | 0.499 | 0.595 | 0.647 | -0.149 |
+
+The prefixes lift every score *including the false positives*, so separation
+gets worse. Higher numbers, same ordering. Left out deliberately - noted here
+so it does not get "discovered" and re-attempted later.
+
+### Status
+
+Routing and chunking are implemented and covered offline by
+`scripts/check_vault_routing.py` (44 cases, no Ollama needed).
+`scripts/measure_vault_retrieval.py` re-measures the threshold against the
+real vault and **has not been run yet** - Ollama was down on this machine when
+the work landed, so `min_similarity` is still the old 0.44 and has NOT been
+re-tuned against the new chunked distribution. Run that script once Ollama is
+back and set the threshold from what it reports.
+
+---
+
+## The connector tools were slow because every lookup ran Opus 5 (2026-08-20)
+
+**Symptom, reported by Tyson:** *"the calendar and notion searching is really
+really slow. same for web search."*
+
+**How it was measured.** Every connector tool shells out to `claude -p`, so the
+CLI's own `--output-format json` reports what the wall clock can't: how many
+tool-calling turns it took, which model answered, and the token/cost split.
+Adding that flag changes how the answer is printed, not the work done, so the
+timings stay honest. Three trials per config, because one fast run proves
+nothing here (the standing lesson from `open_app`).
+
+**Root cause: nothing ever set `--model`, so the CLI used the account default -
+Opus 5 - for every lookup.** A trivial `claude -p "Reply with exactly: OK"`
+came back with `total_cost_usd: 0.27` and a 27,021-token prompt built from
+scratch. Opus was answering "what's on my calendar tomorrow" in 6 turns.
+
+The second cause was specific to Notion: **nothing scoped the lookup**, so a
+plain "what did I edit recently" became search → open a page → open another,
+**13 turns**, against 6 for a calendar lookup.
+
+**Fix.** A per-tool `model` key in `config/default_config.json`, read by
+`_run_headless_claude` (which now takes the whole settings dict instead of five
+positional args, so the next knob costs one line, not six call sites), plus
+`_NOTION_LOOKUP_INSTRUCTION` in `tools.py` - same shape as
+`_CALENDAR_LOOKUP_INSTRUCTION`: it says how to *look something up*, never how to
+word an answer.
+
+**Measured, sequentially, through the real tool functions** (the first pass ran
+4 subprocesses concurrently and distorted the numbers in *both* directions -
+it inflated calendar and under-sold Notion, so the sequential re-run is the one
+quoted here). Calendar was run as an alternating A/B, new/old/new/old, so a slow
+patch of network couldn't land on one arm:
+
+| tool | before | after | turns | correct |
+|---|---|---|---|---|
+| `calendar_events` | 34.0s (28.6-34.3) | **19.4s** (17.0-26.4) | 6 → 3 | 3/3 both arms |
+| `notion_search` | 69.7s | **18.3s** (17.5-18.7) | 13 → 3 | 3/3 |
+
+Notion also got dramatically more *predictable*: a 62-76s spread collapsed to
+17.5-18.7s.
+
+### The part worth remembering: faster was also wrong
+
+Haiku was tried on Notion first and **rejected**. It was the fastest option
+measured (33.7s median) and it answered *"I don't have access to your Notion
+workspace"* in **2 of 3 trials** - a refusal, not an error, so it would have
+surfaced in the overlay as a confident wrong answer. The identical model was
+correct 3/3 on the calendar lookup.
+
+So `model` is per-tool on purpose and is **not** a "smaller is better" dial.
+This is the same class as the `open_app` and `drive_search` misrouting bugs:
+the cheap-looking option fails by *declining to use the tool*, which no latency
+number will ever show you. Measure correctness over several trials before
+changing a model here.
+
+### Follow-up the same day: four tools were STILL on Opus
+
+Tyson's response to the first pass was *"i don't want to ever use opus, so can
+we please fix that"* - and he was right that it wasn't fixed. The first pass set
+`model` on the two tools it benchmarked (`calendar_events`, `notion_search`) and
+left `web_search`, `gmail_search`, `create_calendar_event` and
+`delete_calendar_event` with no `model` key at all, which means the CLI kept
+falling through to the account default. **Opus was never being chosen; it was
+being reached by omission** - the worst kind of default, because nothing in the
+config file looks wrong when a key simply isn't there.
+
+Fixed in two layers:
+
+1. **`--model` is now always passed**, defaulting to
+   `tools.DEFAULT_HEADLESS_MODEL` (`"sonnet"`). The guarantee is in Python, not
+   config, for the same reason as `open_app`'s allowlist - config keys are easy
+   to forget, and a forgotten one silently meant Opus. A new headless tool is
+   safe by construction now, even if whoever adds it never touches the config.
+2. **Explicit `model` on all six tools anyway**, so the assignment is greppable
+   rather than implied.
+
+`scripts/check_headless_models.py` guards it: it stubs `subprocess.run` and
+asserts against the **command line each tool actually builds**, so it catches a
+missing flag rather than a missing config key. It also deletes every `model` key
+from a copy of the config and checks the fallback still lands somewhere safe.
+Offline, ~1s.
+
+Why sonnet and not haiku as the floor: haiku is measurably faster and is used
+where it has been *measured* correct (`calendar_events`), but it refused the
+Notion lookup 2 of 3 times. A default is precisely the case where nothing has
+been measured yet, so it gets the model that was correct everywhere it was tried.
+
+`web_search` moved onto sonnet as part of this, which required raising its
+timeout **90s → 120s**: the measured 94.2s trial that ruled sonnet out an hour
+earlier would otherwise be a hard failure rather than a slow answer. With Opus
+off the table, raising the timeout is the honest way to absorb that tail.
+
+**Verified live afterwards, 3 sequential trials each through the real tool
+functions**, both moved from the Opus account default to sonnet:
+
+| tool | before | after | correct |
+|---|---|---|---|
+| `gmail_search` | 31.0s | **22.6s** (21.1-26.2) | 3/3 |
+| `web_search` | 32.7s | **24.8s** (23.3-31.9) | 3/3 |
+
+The 94.2s tail did not recur - it stands at 1 occurrence in 6 sonnet trials, so
+it is real but uncommon, and 120s now covers it. `gmail_search` had never run
+on anything but Opus before this, so those are its first non-default numbers.
+
+Final state - every headless tool, all measured, none on Opus:
+
+| tool | model | median | was |
+|---|---|---|---|
+| `notion_search` | sonnet | 18.3s | 69.7s |
+| `calendar_events` | haiku | 19.4s | 34.0s |
+| `gmail_search` | sonnet | 22.6s | 31.0s |
+| `web_search` | sonnet | 24.8s | 32.7s |
+| `create_calendar_event` | sonnet | not timed | write tool, gated |
+| `delete_calendar_event` | sonnet | not timed | write tool, gated |
+
+**The two write tools are set to sonnet but have NOT been exercised live at that
+model** - doing so means creating and deleting real calendar events, so it needs
+a disposable test event and Tyson's go-ahead rather than being slipped into a
+latency pass. `delete_calendar_event` was already carrying that caveat from
+Phase 4.
+
+Note this only governs *this project*. The account default is still Opus, which
+is what an interactive `claude` session or any other tool on this machine will
+use - changing that is a Claude Code setting, not something this repo controls.
+
+### `web_search` was measured and deliberately left alone
+
+Sonnet looked like a mild win on the median (27.9s vs 32.7s) but one of its
+three trials took **94.2s** - which is past `web_search`'s own 90s timeout, so
+in the real app that call would have hard-failed with *"Web search timed out."*
+Opus's three trials were 24-38s. Two good runs and one production failure is
+not evidence for a change, so the account default stayed.
+
+**Superseded within the hour** by the follow-up above: with Opus ruled out
+entirely, "keep the account default" stopped being an option, so `web_search`
+moved to sonnet and its timeout went to 120s to cover that tail. The reasoning
+is kept here because the tail is real and still the thing to watch - if web
+searches start timing out in real use, raise the timeout again rather than
+assuming the model is at fault.
+
+### Also measured, so it doesn't get re-derived
+
+- **The local half of the pipeline is not the problem.** `vault.retrieve()`
+  0.12s, `build_tool_schemas()` ~0s, a full no-tool `llm.run()` 0.84s. The
+  connector subprocess is >90% of any connector answer.
+- **~2-4s of every connector call is fixed CLI startup** (Node boot + connecting
+  8 MCP servers) before any model work begins. Not worth attacking yet.
+- **The first connector call after an idle gap costs roughly double** (40.9s vs
+  a ~19s steady state) - the CLI rebuilds its prompt cache per process. This is
+  the same shape as the Ollama `keep_alive` finding, but there is no equivalent
+  lever on a per-call subprocess.
+- **The orphaned `qwen2.5:7b-instruct` `llama-server.exe` is gone.** GPU 0 now
+  sits at 8488/12288 MiB with both models resident. The "still open" item in
+  CLAUDE.md's runtime-optimization note is resolved.
+
+---
+
 ## Three bugs from Tyson's live test run: stale calendar answers, and app names that had to be spelled exactly right (2026-08-19)
 
 ### 1. The second calendar question answered from memory instead of asking

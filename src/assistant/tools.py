@@ -19,7 +19,7 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
-from . import vault
+from . import calendar_cache, calendar_dates, google_calendar, vault
 
 log = logging.getLogger(__name__)
 
@@ -954,6 +954,35 @@ _SPI_GETWORKAREA = 0x0030
 _SW_RESTORE = 9
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
+_SW_SHOWNORMAL = 1
+_SW_SHOWMAXIMIZED = 3
+
+
+class _WINDOWPLACEMENT(ctypes.Structure):
+    """Win32 WINDOWPLACEMENT - used only for its showCmd field, to tell a
+    window's CURRENT state (normal/minimized/maximized) apart from what
+    GetWindowRect reports, which is meaningless to compare against a
+    requested half-screen rect while a window is still maximized."""
+
+    _fields_ = [
+        ("length", wintypes.UINT),
+        ("flags", wintypes.UINT),
+        ("showCmd", wintypes.UINT),
+        ("ptMinPosition", wintypes.POINT),
+        ("ptMaxPosition", wintypes.POINT),
+        ("rcNormalPosition", wintypes.RECT),
+    ]
+
+
+_user32.GetWindowPlacement.argtypes = [wintypes.HWND, ctypes.POINTER(_WINDOWPLACEMENT)]
+_user32.GetWindowPlacement.restype = wintypes.BOOL
+
+
+def _show_cmd(hwnd) -> int:
+    wp = _WINDOWPLACEMENT()
+    wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+    _user32.GetWindowPlacement(hwnd, ctypes.byref(wp))
+    return wp.showCmd
 
 
 def _process_pids(image_name: str) -> list[int]:
@@ -1118,16 +1147,43 @@ def _get_work_area() -> tuple[int, int, int, int]:
     return rect.left, rect.top, rect.right, rect.bottom
 
 
-def _snap_window(hwnd, x: int, y: int, width: int, height: int) -> None:
-    """Restore (un-maximize/un-minimize) then move+resize a window.
+SNAP_SETTLE_SECONDS = 0.2
+SNAP_MAX_ATTEMPTS = 3
 
-    The restore step matters: SetWindowPos on a still-maximized window is
-    largely ignored by Windows, which keeps redrawing it maximized. NOACTIVATE
-    keeps this from stealing focus from whatever the user was doing - the
-    same reasoning as the overlay's own never-takes-focus design.
+
+def _snap_window(hwnd, x: int, y: int, width: int, height: int) -> None:
+    """Restore (un-maximize/un-minimize) then move+resize a window, verifying
+    the result and retrying if the window didn't actually end up restored.
+
+    NOACTIVATE keeps this from stealing focus from whatever the user was
+    doing - the same reasoning as the overlay's own never-takes-focus design.
+
+    The retry loop exists because of a real failure found live: asked to
+    split-screen Discord (Electron, custom titlebar), ShowWindow(SW_RESTORE)
+    and SetWindowPos both reported success and even set
+    GetWindowPlacement().rcNormalPosition to the exact correct half-screen
+    rect - but Discord's own window-state logic re-asserted itself as
+    maximized right after, so what was actually on screen was still
+    full-screen (plus its ~8px invisible resize-border overflow on every
+    edge, GetWindowRect read (-8,-8)-(1928,1048) against an 1920x1080
+    screen). A single ShowWindow+SetWindowPos call is not reliable against
+    an app with its own custom maximize/restore handling; checking
+    GetWindowPlacement's showCmd afterward is what actually catches this -
+    GetWindowRect alone would have looked identical to a legitimate
+    already-correct window if compared naively, since rcNormalPosition really
+    was right the whole time.
     """
-    _user32.ShowWindow(hwnd, _SW_RESTORE)
-    _user32.SetWindowPos(hwnd, None, x, y, width, height, _SWP_NOZORDER | _SWP_NOACTIVATE)
+    for _attempt in range(SNAP_MAX_ATTEMPTS):
+        _user32.ShowWindow(hwnd, _SW_RESTORE)
+        _user32.SetWindowPos(hwnd, None, x, y, width, height, _SWP_NOZORDER | _SWP_NOACTIVATE)
+        time.sleep(SNAP_SETTLE_SECONDS)
+        if _show_cmd(hwnd) != _SW_SHOWMAXIMIZED:
+            return
+    log.warning(
+        "split_screen: window kept re-maximizing itself after %d attempts "
+        "(hwnd=%s) - it may have its own window-state logic fighting this.",
+        SNAP_MAX_ATTEMPTS, hwnd,
+    )
 
 
 def _ensure_app_running(command: list[str], process: str | None) -> str | None:
@@ -1152,6 +1208,30 @@ def _ensure_app_running(command: list[str], process: str | None) -> str | None:
     return "the launch command ran but the app's process never appeared"
 
 
+WINDOW_WAIT_SECONDS = 6.0
+WINDOW_POLL_SECONDS = 0.25
+
+
+def _wait_for_window(pids: set):
+    """Poll _find_main_window for up to WINDOW_WAIT_SECONDS, returning as
+    soon as a match appears. None means it never did.
+
+    A process existing is not the same as its window being ready to find and
+    reposition - confirmed live. Store/MSIX-launched apps (Spotify, Notion,
+    Claude) route through explorer.exe's AppsFolder activation, an extra hop
+    before the real window actually renders/uncloaks, so the process can be
+    running well before _find_main_window would find anything. A single
+    immediate check read that gap as "no window" - see split_screen()'s
+    docstring for what that broke.
+    """
+    deadline = time.monotonic() + WINDOW_WAIT_SECONDS
+    hwnd = _find_main_window(pids)
+    while hwnd is None and time.monotonic() < deadline:
+        time.sleep(WINDOW_POLL_SECONDS)
+        hwnd = _find_main_window(pids)
+    return hwnd
+
+
 def split_screen(left: str, right: str, cfg: dict) -> str:
     """Snap two apps to the left and right halves of the screen, launching
     either one first if it isn't already running.
@@ -1160,6 +1240,13 @@ def split_screen(left: str, right: str, cfg: dict) -> str:
     (_resolve_app_entry), so this can never act on an arbitrary process name
     the model happens to type - only ever an app already vetted for
     open_app.
+
+    Launching is a separate pass from window-finding, deliberately. Found
+    live: asked for Spotify (left) + Chrome (right), Spotify launched but
+    _find_main_window couldn't see its window yet (see _wait_for_window's
+    docstring) - and the original single-pass version treated that as fatal
+    and returned immediately, so Chrome was NEVER launched at all. Now both
+    apps get launched regardless of how either one's window search goes.
     """
     resolved_sides = []
     for name in (left, right):
@@ -1173,19 +1260,22 @@ def split_screen(left: str, right: str, cfg: dict) -> str:
     if left_name == right_name:
         return f"Both sides resolved to the same app ({left_name!r}) - pick two different apps."
 
-    hwnds = []
-    for requested, command, process in resolved_sides:
+    for requested, _command, process in resolved_sides:
         if process is None:
             return (
                 f"Can't split-screen {requested!r}: its open_app config entry "
                 "has no process name to find its window by."
             )
+
+    for requested, command, process in resolved_sides:
         error = _ensure_app_running(command, process)
         if error:
             return f"Could not open {requested} for split screen: {error}"
 
+    hwnds = []
+    for requested, _command, process in resolved_sides:
         pids = set(_process_pids(process))
-        hwnd = _find_main_window(pids)
+        hwnd = _wait_for_window(pids)
         if hwnd is None:
             return f"{requested} is running, but no visible window was found to position."
         hwnds.append(hwnd)
@@ -1243,9 +1333,17 @@ def build_split_screen_schema(cfg: dict) -> dict:
 # --- headless Claude CLI helper --------------------------------------------
 
 
-def _run_headless_claude(
-    label: str, prompt: str, allowed_tools: str, timeout_seconds: int, cli: str
-) -> str:
+# The model used by any headless tool whose config block doesn't name one.
+# Deliberately NOT the account default: this is the backstop that keeps a new
+# tool (or a config block someone forgot to fill in) off Opus 5. Sonnet is the
+# safe floor rather than haiku - haiku is faster and is used where it has been
+# measured correct (calendar_events), but it REFUSED the Notion lookup 2 of 3
+# times in benchmarking, so it is opt-in per tool, never the default.
+DEFAULT_HEADLESS_MODEL = "sonnet"
+
+
+
+def _run_headless_claude(label: str, prompt: str, settings: dict) -> str:
     """Shell out to the Claude Code CLI in headless mode ("-p" = print: one
     prompt in, one answer out, no interactive session) and return its answer
     as plain text.
@@ -1261,13 +1359,35 @@ def _run_headless_claude(
     the existing Claude subscription rather than needing separate API keys
     for each service.
     """
+    cli = settings["cli"]
+    timeout_seconds = settings["timeout_seconds"]
     resolved = shutil.which(cli)
     if resolved is None:
         return f"{label} is unavailable: the {cli!r} CLI was not found on PATH."
 
     # A list, never shell=True: the prompt is passed as one argv element, so a
     # misheard phrase full of quotes or ampersands is just text, not commands.
-    command = [resolved, "-p", prompt, "--allowedTools", allowed_tools]
+    command = [resolved, "-p", prompt, "--allowedTools", settings["allowed_tools"]]
+
+    # Which Claude model answers this lookup, and the single biggest latency
+    # lever these tools have (see docs/BUGS.md for the numbers).
+    #
+    # `--model` is ALWAYS passed - never omitted. Omitting it makes the CLI
+    # fall through to whatever the signed-in account's default is, which on
+    # this machine was Opus 5: far more model than a calendar lookup needs,
+    # 2-4x slower, and Tyson's explicit instruction is to never use it. That
+    # fallback is exactly how four tools stayed on Opus after the first pass
+    # of this fix - config keys are easy to forget, so the guarantee lives
+    # here in Python rather than in the config file, the same reasoning as
+    # open_app's allowlist and _resolve_managed_path(): schema and config
+    # wording only express an intention, Python is what binds.
+    #
+    # Verified over 18 benchmarked runs: every run with an explicit --model
+    # billed only that model, every run without it billed Opus. (A little
+    # haiku always shows up alongside it for the CLI's own internal
+    # housekeeping - that isn't the answering model and can't be turned off.)
+    model = settings.get("model") or DEFAULT_HEADLESS_MODEL
+    command += ["--model", model]
 
     try:
         result = subprocess.run(
@@ -1379,7 +1499,7 @@ def web_search(query: str, cfg: dict) -> str:
     # line for a list of arguments, not a Claude Code behaviour.
     prompt = f"{query} {_FRESHNESS_INSTRUCTION}"
     return _run_headless_claude(
-        "Web search", prompt, settings["allowed_tools"], settings["timeout_seconds"], settings["cli"]
+        "Web search", prompt, settings
     )
 
 
@@ -1421,13 +1541,142 @@ WEB_SEARCH_SCHEMA = {
 # naming is the first thing to check. See docs/CODEBASE.md.
 
 
-def calendar_events(query: str, cfg: dict) -> str:
-    """Look up events on the user's Google Calendar - read-only."""
+# Asks for the day's events as DATA rather than as an answer, for the
+# background prefetch (calendar_cache.py). The distinction matters: a cached
+# sentence only answers the question it was written for, while a cached listing
+# can answer any question about that day - see calendar_cache's docstring.
+_CALENDAR_LISTING_INSTRUCTION = (
+    "List every event on that day, one per line, as 'HH:MM-HH:MM Title' using "
+    "the calendar's own time zone, or all-day events as 'All day Title'. If "
+    "the day has no events at all, reply with exactly NONE. Output only those "
+    "lines - no preamble, no summary, no commentary."
+)
+
+
+def _default_span(cfg: dict) -> calendar_dates.DateRange:
+    """What "what's on my calendar?" means when it names no date at all.
+
+    A horizon rather than a refusal: the question is common, and answering it
+    with the next week of events is both useful and honest, since the range
+    covered is stated in the reply.
+    """
+    settings = google_calendar.settings_for(cfg)
+    days = int(settings.get("default_horizon_days", 7))
+    today = datetime.date.today()
+    return calendar_dates.DateRange(
+        today, today + datetime.timedelta(days=days - 1), f"the next {days} days"
+    )
+
+
+def _calendar_via_api(query: str, cfg: dict) -> str:
+    """Answer a calendar question straight from the Calendar REST API.
+
+    The division of labour is the entire point of this path: **Python decides
+    which dates the question is about, and the API returns exactly those days.**
+    Neither model gets a say in the date any more, which is what structurally
+    retires the paginated-empty-day and stale-follow-up bugs rather than
+    pressuring them with prompt wording (docs/BUGS.md).
+
+    The result is a listing plus the literal dates it covers - never a finished
+    sentence. Phrasing stays with the local model in llm.py, exactly as it
+    already does for the cached path, so any question about those days can be
+    answered from one fetch.
+    """
+    settings = google_calendar.settings_for(cfg)
+    span = calendar_dates.resolve(query) or _default_span(cfg)
+    max_events = int(settings.get("max_events", 200))
+
+    calendar = google_calendar.client(cfg)
+    events = calendar.read(span, max_events=max_events)
+    listing = google_calendar.format_range(events, span)
+
+    # Disclosure, not decoration. The one thing that makes a resolved date safe
+    # is that the user can see which date it resolved to - see the "next
+    # Friday" note in calendar_dates.py.
+    header = f"Schedule for {span.label} ({span.spoken_dates()}):"
+    if not listing:
+        return f"Nothing is scheduled for {span.label} ({span.spoken_dates()})."
+    if len(events) >= max_events:
+        listing += (
+            f"\n\n(Stopped after {max_events} events - there may be more in "
+            "this period.)"
+        )
+    return f"{header}\n{listing}"
+
+
+def calendar_day_listing(day: str, cfg: dict) -> str:
+    """One day's events as a compact listing, for the background prefetch.
+
+    `day` is a plain word - "today" or "tomorrow" - and is resolved the same
+    way the live path resolves it, so the cache and a live lookup can never
+    disagree about which date a word meant.
+    """
     settings = cfg["tools"]["calendar_events"]
+
+    if google_calendar.enabled(cfg):
+        span = calendar_dates.resolve(day)
+        if span is None:
+            raise RuntimeError(f"Calendar prefetch: could not resolve {day!r}")
+        calendar = google_calendar.client(cfg)
+        lines = google_calendar.format_day(
+            calendar.read(span, max_events=int(settings.get("max_events", 200))),
+            span.start,
+        )
+        return "\n".join(lines) if lines else f"No events scheduled {day}."
+
+    prompt = (
+        f"What is on my calendar {day}? "
+        f"{_CALENDAR_LOOKUP_INSTRUCTION} {_CALENDAR_LISTING_INSTRUCTION}"
+    )
+    answer = _run_headless_claude("Calendar prefetch", prompt, settings)
+    # Never cache an error string as if it were a schedule. Every failure from
+    # the helper is prefixed with the label it was given.
+    if answer.startswith("Calendar prefetch "):
+        raise RuntimeError(answer)
+    if answer.strip().upper() == "NONE":
+        return f"No events scheduled {day}."
+    return answer
+
+
+def calendar_events(query: str, cfg: dict) -> str:
+    """Look up events on the user's Google Calendar - read-only.
+
+    Three paths, in order of cost: the background prefetch cache (instant), a
+    direct Calendar API call (well under a second), and the original headless
+    Claude subprocess (~19s), which now only runs as a fallback.
+    """
+    settings = cfg["tools"]["calendar_events"]
+
+    # The common case - "what's on my calendar today/tomorrow" - may already be
+    # sitting in the background cache. Only a question entirely about one
+    # prefetched day qualifies, and the cached value states its own age;
+    # anything else falls through. See calendar_cache.py.
+    cache = calendar_cache.active()
+    if cache is not None:
+        cached = cache.lookup(query)
+        if cached is not None:
+            log.info("Calendar: answered from prefetch cache")
+            return cached
+
+    if google_calendar.enabled(cfg):
+        try:
+            return _calendar_via_api(query, cfg)
+        except google_calendar.CalendarUnavailable as exc:
+            # A setup problem - no token, a dead grant. Surfaced in words
+            # rather than papered over with the slow path, because the slow
+            # path working is exactly what would hide it: the assistant would
+            # keep answering, 19s at a time, and nobody would know why.
+            log.warning("Calendar: direct API unavailable: %s", exc)
+            return str(exc)
+        except Exception:
+            # Anything transient - a network stall, a 5xx from Google. Here
+            # falling back IS the right call: the question still gets answered.
+            log.exception("Calendar: direct API failed, falling back to Claude")
+
     # Single-space joins, never "\n" - see _CALENDAR_LOOKUP_INSTRUCTION.
     prompt = f"{query} {_CALENDAR_LOOKUP_INSTRUCTION} {_ONE_SHOT_INSTRUCTION}"
     return _run_headless_claude(
-        "Calendar lookup", prompt, settings["allowed_tools"], settings["timeout_seconds"], settings["cli"]
+        "Calendar lookup", prompt, settings
     )
 
 
@@ -1521,8 +1770,7 @@ def create_calendar_event(details: str, cfg: dict, confirm=DEFAULT_CONFIRM) -> s
 
     prompt = f"Create this calendar event: {details} {_ONE_SHOT_INSTRUCTION} {_NO_DUPLICATE_INSTRUCTION}"
     return _run_headless_claude(
-        "Calendar event creation", prompt, settings["allowed_tools"],
-        settings["timeout_seconds"], settings["cli"],
+        "Calendar event creation", prompt, settings,
     )
 
 
@@ -1614,8 +1862,7 @@ def delete_calendar_event(details: str, cfg: dict, confirm=DEFAULT_CONFIRM) -> s
         f"{_CALENDAR_LOOKUP_INSTRUCTION} {_DELETE_SAFETY_INSTRUCTION}"
     )
     return _run_headless_claude(
-        "Calendar event deletion", prompt, settings["allowed_tools"],
-        settings["timeout_seconds"], settings["cli"],
+        "Calendar event deletion", prompt, settings,
     )
 
 
@@ -1661,7 +1908,7 @@ def gmail_search(query: str, cfg: dict) -> str:
     settings = cfg["tools"]["gmail_search"]
     prompt = f"{query} {_ONE_SHOT_INSTRUCTION}"
     return _run_headless_claude(
-        "Gmail search", prompt, settings["allowed_tools"], settings["timeout_seconds"], settings["cli"]
+        "Gmail search", prompt, settings
     )
 
 
@@ -1701,12 +1948,35 @@ GMAIL_SEARCH_SCHEMA = {
 # the "notion-" prefix. Guessing "..._search" or "...__search" by analogy with
 # Gmail/Calendar would silently fail with a no-permission error, which is the
 # same failure mode docs/BUGS.md warns about for guessed MCP names.
+# Notion was the slowest tool in the project by a wide margin: 62.6s median
+# over 3 trials, and the reason was visible in the turn count - 13 tool-calling
+# turns, against 6 for a calendar lookup. Nothing scoped the lookup, so a plain
+# "what did I edit recently" turned into a search followed by opening page
+# after page to see what was in them. This is the same shape of fix as
+# _CALENDAR_LOOKUP_INSTRUCTION: it says how to LOOK SOMETHING UP, never how to
+# word the answer (see CLAUDE.md's tool-description convention).
+#
+# Measured with model="sonnet" (config), 3 trials each: sonnet alone 40.6s
+# median / 3.7 turns, sonnet + this instruction 34.4s median / 3.0 turns, both
+# correct 3/3. Honest reading: the big win is the model change, and THIS
+# instruction's extra ~6s is within the run-to-run spread at 3 trials - it is
+# kept because it reliably removed the wandering (turns 3.7 -> 3.0, worst case
+# 41s -> 34.5s) and cannot make the answer wrong, not because 6s was proven.
+_NOTION_LOOKUP_INSTRUCTION = (
+    "Use the fewest tool calls that can answer this. For anything about what "
+    "was recently edited, viewed, or worked on, call list-recent-pages and "
+    "answer from the titles and timestamps it returns. Use search only to "
+    "find specific content by topic. Do not fetch a page's full contents "
+    "unless the question asks about what is inside that particular page."
+)
+
+
 def notion_search(query: str, cfg: dict) -> str:
     """Search and read the user's Notion workspace - read-only."""
     settings = cfg["tools"]["notion_search"]
-    prompt = f"{query} {_ONE_SHOT_INSTRUCTION}"
+    prompt = f"{query} {_NOTION_LOOKUP_INSTRUCTION} {_ONE_SHOT_INSTRUCTION}"
     return _run_headless_claude(
-        "Notion search", prompt, settings["allowed_tools"], settings["timeout_seconds"], settings["cli"]
+        "Notion search", prompt, settings
     )
 
 
